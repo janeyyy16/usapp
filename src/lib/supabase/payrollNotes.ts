@@ -100,3 +100,11 @@ export async function acknowledgePayrollNote(noteId: string): Promise<void> {
   const { error } = await supabase.rpc("acknowledge_payroll_note", { p_note_id: noteId });
   if (error) throw new Error(friendly(error.message));
 }
+
+/** "start|end" -> note, every period for one person — Payroll History → By person. */
+export async function getPayrollNotesForProfile(profileId: string): Promise<Map<string, PayrollNote>> {
+  if (!profileId) return new Map();
+  const { data, error } = await supabase.from("payroll_employee_notes").select(COLUMNS).eq("profile_id", profileId);
+  if (error) throw new Error(friendly(error.message));
+  return new Map((data ?? []).map((r) => [`${r.period_start}|${r.period_end}`, mapRow(r)]));
+}

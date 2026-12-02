@@ -1,12 +1,12 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Download, Loader2, MessageSquareWarning } from "lucide-react";
+import { ChevronDown, ChevronRight, Download, Loader2, MessageSquareWarning, Search } from "lucide-react";
 import { toast } from "sonner";
-import { getPayrollReviewBreakdowns, getPayrollReviewPeriods, reviewBreakdownTotal, type PayrollReviewAmounts, type PayrollReviewBreakdown } from "@/lib/supabase/payrollReviewBreakdowns";
-import { getPayrollReviewDatesByPeriod, getPayrollReviewMarks, type PayrollReviewMark } from "@/lib/supabase/payrollReviewMarks";
+import { getPayrollReviewBreakdowns, getPayrollReviewBreakdownsForProfile, getPayrollReviewPeriods, reviewBreakdownTotal, type PayrollReviewAmounts, type PayrollReviewBreakdown } from "@/lib/supabase/payrollReviewBreakdowns";
+import { getPayrollReviewDatesByPeriod, getPayrollReviewMarks, getPayrollReviewMarksForProfile, type PayrollReviewMark } from "@/lib/supabase/payrollReviewMarks";
 import { getTechCustomPayItems, type TechCustomPayItem } from "@/lib/supabase/techPayroll";
-import { getPayrollNotesForPeriod, savePayrollNote, type PayrollNote } from "@/lib/supabase/payrollNotes";
+import { getPayrollNotesForPeriod, getPayrollNotesForProfile, savePayrollNote, type PayrollNote } from "@/lib/supabase/payrollNotes";
 import { createNotification } from "@/lib/supabase/notifications";
-import { getTechTaxLinesForPeriod, taxLineAmount, type TechTaxLine } from "@/lib/supabase/techTaxLines";
+import { getTechTaxLinesForPeriod, getTechTaxLinesForProfile, taxLineAmount, type TechTaxLine } from "@/lib/supabase/techTaxLines";
 import { isPayPeriod as isBiweeklyPayPeriod } from "@/lib/payPeriods";
 
 export interface PayrollHistoryRun {
@@ -151,6 +151,84 @@ const HISTORY_GROUPS: { id: HistoryGroup; label: string }[] = [
 const inGroup = (r: { isTech: boolean; isPH: boolean }, g: HistoryGroup) =>
   g === "all" || (g === "tech" ? r.isTech : !r.isTech && (g === "ph" ? r.isPH : !r.isPH));
 const hrs = (n: number) => n.toFixed(2);
+
+/**
+ * One person's pay for one period: the saved run line (if any), with a
+ * technician's reviewed breakdown as the final gross and their tax lines
+ * taken off. Shared by the By period and By person views.
+ */
+function buildHistoryRow(
+  id: string,
+  emp: PayrollHistoryPerson | undefined,
+  li: PayrollHistoryLineItem | null,
+  review: PayrollReviewBreakdown | undefined,
+  taxLines: Pick<TechTaxLine, "label" | "mode" | "amount">[],
+): HistoryRow {
+  const base = {
+    id,
+    li,
+    name: emp?.full_name || review?.technicianName || "Unknown employee",
+    department: emp?.department || "Unspecified",
+    role: emp?.roleLabel || "",
+    branch: emp?.assigned_branch || review?.branch || "",
+    isPH: emp?.country === "PH",
+    isTech: (emp?.department ?? "").trim().toLowerCase() === "technician" || !!review,
+  };
+  const taxesOn = (gross: number) =>
+    taxLines
+      .map((t) => ({ kind: "tax", description: t.label.trim() || "Tax", amount: taxLineAmount(t, gross), percent: t.mode === "percent" ? t.amount : null }))
+      .filter((t) => Math.abs(t.amount) >= 0.005);
+  if (!li) {
+    // Not in the saved run — the reviewed breakdown is the only pay record.
+    const total = review ? reviewBreakdownTotal(review) : null;
+    const taxes = total != null ? taxesOn(total) : [];
+    const tax = taxes.reduce((sum, t) => sum + t.amount, 0);
+    return { ...base, rate: 0, regularPay: 0, overtimePay: 0, annualSalary: null, grossPay: total, extraPay: 0, adjustments: taxes, totalPay: total != null ? total - tax : null };
+  }
+  // A technician's reviewed breakdown (Tech Activity Report → Done) is the
+  // final pay; the run line can be a snapshot saved before the period's
+  // hours / report were finished (35 of 105 hrs, no tickets or mileage).
+  const savedGross = li.gross_pay;
+  const grossPay = review ? reviewBreakdownTotal(review) : savedGross;
+  const extraPay = li.extra_pay || 0;
+  // Net pay already includes the adjustments; older lines have net = gross.
+  const netPay = (li.net_pay != null ? Number(li.net_pay) : savedGross) - savedGross + grossPay;
+  // Saved adjustments, then the technician's tax lines (Net Pay After Tax on the report).
+  const techTaxes = taxesOn(grossPay);
+  const adjustments = [...(li.breakdown?.adjustments ?? []).map((a) => ({ ...a, amount: Number(a.amount) })), ...techTaxes];
+  const techTaxTotal = techTaxes.reduce((sum, t) => sum + t.amount, 0);
+  return {
+    ...base,
+    rate: li.hourly_rate,
+    regularPay: li.regular_pay,
+    overtimePay: li.overtime_pay,
+    annualSalary: li.annual_salary != null ? li.annual_salary : null,
+    grossPay,
+    extraPay,
+    adjustments,
+    totalPay: netPay + extraPay - techTaxTotal,
+  };
+}
+
+/**
+ * Taxes / deductions / reimbursements for one row: the run line's
+ * adjustments, plus a technician's custom-line deductions, pre-tax
+ * insurance and mileage from the reviewed breakdown.
+ */
+function splitPay(r: HistoryRow, review: PayrollReviewBreakdown | undefined) {
+  const out = { taxes: 0, deductions: 0, reimbursements: 0 };
+  for (const a of r.adjustments) {
+    const amount = Math.abs(Number(a.amount) || 0);
+    if (a.kind === "tax") out.taxes += amount;
+    else if (a.kind === "deduction") out.deductions += amount;
+    else if (a.kind === "reimbursement") out.reimbursements += amount;
+  }
+  if (review) {
+    out.deductions += (review.deduction || 0) + (review.pretaxInsurance || 0);
+    out.reimbursements += review.mileageOtherReimb || 0;
+  }
+  return out;
+}
 const fmtDay = (iso: string) => new Date(`${iso}T00:00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
 const fmtStamp = (iso: string) => new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
 
@@ -282,60 +360,14 @@ export function PayrollHistoryTab({
     const lineByProfile = new Map(run ? lineItems.filter((li) => li.payroll_run_id === run.id).map((li) => [li.profile_id, li] as const) : []);
     const ids = new Set([...lineByProfile.keys(), ...marks.keys(), ...breakdowns.keys()]);
     return [...ids]
-      .map((id): HistoryRow => {
-        const emp = employeeById.get(id);
-        const li = lineByProfile.get(id) ?? null;
-        const review = breakdowns.get(id);
-        const base = {
-          id,
-          li,
-          name: emp?.full_name || review?.technicianName || "Unknown employee",
-          department: emp?.department || "Unspecified",
-          role: emp?.roleLabel || "",
-          branch: emp?.assigned_branch || review?.branch || "",
-          isPH: emp?.country === "PH",
-          isTech: (emp?.department ?? "").trim().toLowerCase() === "technician" || !!review,
-        };
-        if (!li) {
-          // Not in the saved run — the reviewed breakdown is the only pay record.
-          const total = review ? reviewBreakdownTotal(review) : null;
-          const taxes = total != null
-            ? (taxLines.get(id) ?? [])
-                .map((t) => ({ kind: "tax", description: t.label.trim() || "Tax", amount: taxLineAmount(t, total), percent: t.mode === "percent" ? t.amount : null }))
-                .filter((t) => Math.abs(t.amount) >= 0.005)
-            : [];
-          const tax = taxes.reduce((sum, t) => sum + t.amount, 0);
-          return { ...base, rate: 0, regularPay: 0, overtimePay: 0, annualSalary: null, grossPay: total, extraPay: 0, adjustments: taxes, totalPay: total != null ? total - tax : null };
-        }
-        // A technician's reviewed breakdown (Tech Activity Report → Done) is the
-        // final pay; the run line can be a snapshot saved before the period's
-        // hours / report were finished (35 of 105 hrs, no tickets or mileage).
-        const savedGross = li.gross_pay;
-        const grossPay = review ? reviewBreakdownTotal(review) : savedGross;
-        const extraPay = (li.extra_pay || 0);
-        // Net pay already includes the adjustments; older lines have net = gross.
-        const netPay = (li.net_pay != null ? Number(li.net_pay) : savedGross) - savedGross + grossPay;
-        // Saved adjustments, then the technician's tax lines (Net Pay After Tax on the report).
-        const techTaxes = (taxLines.get(id) ?? [])
-          .map((t) => ({ kind: "tax", description: t.label.trim() || "Tax", amount: taxLineAmount(t, grossPay), percent: t.mode === "percent" ? t.amount : null }))
-          .filter((t) => Math.abs(t.amount) >= 0.005);
-        const adjustments = [...(li.breakdown?.adjustments ?? []).map((a) => ({ ...a, amount: Number(a.amount) })), ...techTaxes];
-        const techTaxTotal = techTaxes.reduce((sum, t) => sum + t.amount, 0);
-        return {
-          ...base,
-          rate: li.hourly_rate,
-          regularPay: li.regular_pay,
-          overtimePay: li.overtime_pay,
-          annualSalary: li.annual_salary != null ? li.annual_salary : null,
-          grossPay,
-          extraPay,
-          adjustments,
-          totalPay: netPay + extraPay - techTaxTotal,
-        };
-      })
+      .map((id) => buildHistoryRow(id, employeeById.get(id), lineByProfile.get(id) ?? null, breakdowns.get(id), taxLines.get(id) ?? []))
       .sort((a, b) => a.department.localeCompare(b.department) || a.name.localeCompare(b.name));
   }, [run, lineItems, marks, breakdowns, taxLines, employeeById]);
 
+  // By period (everyone in one period) or By person (one person, every period).
+  const [view, setView] = useState<"period" | "person">("period");
+  const [personId, setPersonId] = useState("");
+  const openPerson = (id: string) => { setPersonId(id); setView("person"); };
   const [group, setGroup] = useState<HistoryGroup>("all");
   /** Ticked departments; empty = all departments. */
   const [selectedDepts, setSelectedDepts] = useState<Set<string>>(new Set());
@@ -363,24 +395,7 @@ export function PayrollHistoryTab({
   const visible = groupRows.filter((r) => (selectedDepts.size === 0 || selectedDepts.has(r.department)) && (!q || r.name.toLowerCase().includes(q)));
   const visibleTotal = visible.reduce((s, r) => s + (r.totalPay ?? 0), 0);
   const notInRun = visible.filter((r) => !r.li).length;
-  // Taxes / deductions / reimbursements per person: the run line's
-  // adjustments, plus a technician's custom-line deductions, pre-tax
-  // insurance and mileage from the reviewed breakdown.
-  const splitOf = (r: HistoryRow) => {
-    const out = { taxes: 0, deductions: 0, reimbursements: 0 };
-    for (const a of r.adjustments) {
-      const amount = Math.abs(Number(a.amount) || 0);
-      if (a.kind === "tax") out.taxes += amount;
-      else if (a.kind === "deduction") out.deductions += amount;
-      else if (a.kind === "reimbursement") out.reimbursements += amount;
-    }
-    const review = breakdowns.get(r.id);
-    if (review) {
-      out.deductions += (review.deduction || 0) + (review.pretaxInsurance || 0);
-      out.reimbursements += review.mileageOtherReimb || 0;
-    }
-    return out;
-  };
+  const splitOf = (r: HistoryRow) => splitPay(r, breakdowns.get(r.id));
   const totals = useMemo(() => {
     const t = { gross: 0, net: 0, taxes: 0, deductions: 0, reimbursements: 0 };
     for (const r of visible) {
@@ -463,6 +478,21 @@ export function PayrollHistoryTab({
     return `${fmtDay(start)} – ${fmtDay(end)} · ${when}`;
   };
 
+  if (view === "person") {
+    return (
+      <PersonHistory
+        personId={personId}
+        onPersonChange={setPersonId}
+        employees={employees}
+        runByPeriod={runByPeriod}
+        lineItems={lineItems}
+        myProfileId={myProfileId}
+        myName={myName}
+        viewSwitch={<ViewSwitch view={view} onChange={setView} />}
+      />
+    );
+  }
+
   return (
     <div className="bg-slate-900/60 border border-white/10 rounded-xl overflow-hidden">
       <div className="px-4 py-3 border-b border-white/10 flex flex-wrap items-center gap-3">
@@ -470,6 +500,7 @@ export function PayrollHistoryTab({
           <h2 className="font-semibold text-sm text-white">Payroll History</h2>
           <p className="text-xs text-slate-400">Past pay periods. Click a name to see what made up their pay.</p>
         </div>
+        <ViewSwitch view={view} onChange={setView} />
         {detailLoading && <Loader2 className="h-4 w-4 animate-spin text-slate-400" />}
         <div className="flex flex-wrap gap-1 rounded-lg border border-white/10 bg-slate-950/50 p-1" role="tablist" aria-label="Employee group">
           {HISTORY_GROUPS.map((g) => (
@@ -617,6 +648,15 @@ export function PayrollHistoryTab({
                   {open && (
                     <tr className="border-b border-white/5">
                       <td colSpan={11} className="bg-slate-800/60 px-6 py-4">
+                        <div className="mb-3 flex justify-end">
+                          <button
+                            type="button"
+                            onClick={() => openPerson(id)}
+                            className="rounded-lg border border-blue-400/30 bg-blue-500/10 px-3 py-1 text-xs font-semibold text-blue-200 hover:bg-blue-500/20"
+                          >
+                            All periods for {r.name} →
+                          </button>
+                        </div>
                         <PayBreakdown row={r} mark={mark} review={review} />
                         <NoteToEmployee
                           key={`${id}|${selectedKey}`}
@@ -644,6 +684,552 @@ export function PayrollHistoryTab({
               );
             })}
           </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function ViewSwitch({ view, onChange }: { view: "period" | "person"; onChange: (v: "period" | "person") => void }) {
+  return (
+    <div className="flex gap-1 rounded-lg border border-white/10 bg-slate-950/50 p-1" role="tablist" aria-label="View">
+      {([["period", "By period"], ["person", "By person"]] as const).map(([id, label]) => (
+        <button
+          key={id}
+          type="button"
+          role="tab"
+          aria-selected={view === id}
+          onClick={() => onChange(id)}
+          className={`rounded-md px-3 py-1.5 text-xs font-semibold transition ${view === id ? "bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/40" : "text-slate-400 hover:bg-white/5 hover:text-slate-200"}`}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** Search-as-you-type person picker. */
+function PersonPicker({ people, value, onChange }: { people: { id: string; name: string; sub: string }[]; value: string; onChange: (id: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState("");
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false); };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [open]);
+  const current = people.find((p) => p.id === value);
+  const needle = q.trim().toLowerCase();
+  const matches = (needle ? people.filter((p) => p.name.toLowerCase().includes(needle) || p.sub.toLowerCase().includes(needle)) : people).slice(0, 60);
+  return (
+    <div ref={ref} className="relative normal-case tracking-normal">
+      <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-slate-800 px-3 py-1.5 w-80">
+        <Search className="h-4 w-4 shrink-0 text-slate-400" />
+        <input
+          value={open ? q : current?.name ?? ""}
+          onFocus={() => { setOpen(true); setQ(""); }}
+          onChange={(e) => { setQ(e.target.value); setOpen(true); }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setOpen(false);
+            if (e.key === "Enter" && matches[0]) { onChange(matches[0].id); setOpen(false); }
+          }}
+          placeholder="Search a name…"
+          className="flex-1 bg-transparent text-sm text-white outline-none placeholder:text-slate-500"
+        />
+      </div>
+      {open && (
+        <div className="absolute left-0 top-full z-30 mt-1 max-h-80 w-full overflow-y-auto rounded-lg border border-white/10 bg-slate-800 py-1 shadow-xl">
+          {matches.length === 0 && <div className="px-3 py-2 text-xs text-slate-500">No one matches.</div>}
+          {matches.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              onClick={() => { onChange(p.id); setOpen(false); }}
+              className={`flex w-full items-baseline justify-between gap-2 px-3 py-1.5 text-left text-sm hover:bg-white/5 ${p.id === value ? "text-emerald-200" : "text-slate-200"}`}
+            >
+              <span className="truncate">{p.name}</span>
+              <span className="shrink-0 text-[10px] text-slate-500">{p.sub}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Payroll History → By person: one employee's pay across every period on
+ * one page — the same numbers as By period (saved run line, reviewed
+ * breakdown, tax lines), one row per period, newest first.
+ */
+function PersonHistory({
+  personId,
+  onPersonChange,
+  employees,
+  runByPeriod,
+  lineItems,
+  myProfileId,
+  myName,
+  viewSwitch,
+}: {
+  personId: string;
+  onPersonChange: (id: string) => void;
+  employees: PayrollHistoryPerson[];
+  runByPeriod: Map<string, PayrollHistoryRun>;
+  lineItems: PayrollHistoryLineItem[];
+  myProfileId: string | null;
+  myName: string | null;
+  viewSwitch: React.ReactNode;
+}) {
+  const emp = employees.find((e) => e.id === personId);
+  // Everyone with a payroll line comes first in the picker; the rest are still searchable.
+  const people = useMemo(() => {
+    const withLines = new Set(lineItems.map((li) => li.profile_id));
+    return employees
+      .map((e) => ({ id: e.id, name: e.full_name || "Unknown", sub: [e.roleLabel || e.department, e.assigned_branch].filter(Boolean).join(" · "), has: withLines.has(e.id) }))
+      .sort((a, b) => Number(b.has) - Number(a.has) || a.name.localeCompare(b.name));
+  }, [employees, lineItems]);
+
+  // The list shown before anyone is picked: everyone, A–Z or grouped by role,
+  // with how many saved payroll periods they have and the latest one.
+  const [rosterSort, setRosterSort] = useState<"name" | "role">("name");
+  const [rosterQ, setRosterQ] = useState("");
+  const [showNoPayroll, setShowNoPayroll] = useState(false);
+  const roster = useMemo(() => {
+    const runPeriod = new Map([...runByPeriod].map(([key, run]) => [run.id, key] as const));
+    const byPerson = new Map<string, Set<string>>();
+    for (const li of lineItems) {
+      const key = runPeriod.get(li.payroll_run_id);
+      if (!key) continue;
+      if (!byPerson.has(li.profile_id)) byPerson.set(li.profile_id, new Set());
+      byPerson.get(li.profile_id)!.add(key);
+    }
+    return employees.map((e) => {
+      const keys = [...(byPerson.get(e.id) ?? [])].sort();
+      return {
+        id: e.id,
+        name: e.full_name || "Unknown",
+        role: e.roleLabel || e.department || "Unspecified",
+        department: e.department || "",
+        branch: e.assigned_branch || "",
+        periods: keys.length,
+        latest: keys.length ? keys[keys.length - 1].split("|") : null,
+      };
+    });
+  }, [employees, lineItems, runByPeriod]);
+  const noPayrollCount = roster.filter((r) => r.periods === 0).length;
+  const rosterShown = useMemo(() => {
+    const q = rosterQ.trim().toLowerCase();
+    return roster
+      .filter((r) => (showNoPayroll || r.periods > 0) && (!q || `${r.name} ${r.role} ${r.department} ${r.branch}`.toLowerCase().includes(q)))
+      .sort((a, b) => (rosterSort === "role" ? a.role.localeCompare(b.role) : 0) || a.name.localeCompare(b.name));
+  }, [roster, rosterQ, rosterSort, showNoPayroll]);
+
+  const [breakdowns, setBreakdowns] = useState<Map<string, PayrollReviewBreakdown>>(new Map());
+  const [marks, setMarks] = useState<Map<string, PayrollReviewMark>>(new Map());
+  const [taxLines, setTaxLines] = useState<Map<string, Pick<TechTaxLine, "label" | "mode" | "amount">[]>>(new Map());
+  const [notes, setNotes] = useState<Map<string, PayrollNote>>(new Map());
+  const [notesError, setNotesError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [showAllRanges, setShowAllRanges] = useState(false);
+  useEffect(() => {
+    setBreakdowns(new Map());
+    setMarks(new Map());
+    setTaxLines(new Map());
+    setNotes(new Map());
+    setNotesError(null);
+    setExpanded(new Set());
+    if (!personId) return;
+    let cancelled = false;
+    setLoading(true);
+    Promise.all([
+      getPayrollReviewBreakdownsForProfile(personId).catch((err) => { console.error("By person: breakdowns", err); return [] as PayrollReviewBreakdown[]; }),
+      getPayrollReviewMarksForProfile(personId).catch((err) => { console.error("By person: review marks", err); return new Map<string, PayrollReviewMark>(); }),
+      getTechTaxLinesForProfile(personId),
+      getPayrollNotesForProfile(personId).catch((err) => {
+        if (!cancelled) setNotesError(err instanceof Error ? err.message : "Failed to load notes.");
+        return new Map<string, PayrollNote>();
+      }),
+    ])
+      .then(([b, m, t, n]) => {
+        if (cancelled) return;
+        setBreakdowns(new Map(b.map((r) => [`${r.periodStart}|${r.periodEnd}`, r])));
+        setMarks(m);
+        setTaxLines(t);
+        setNotes(n);
+      })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [personId]);
+
+  // Every period with a pay record for them: a line in that period's latest
+  // run (as By period shows it), a review mark, or a reviewed breakdown.
+  const periods = useMemo(() => {
+    if (!personId) return [];
+    const lineByRun = new Map(lineItems.filter((li) => li.profile_id === personId).map((li) => [li.payroll_run_id, li] as const));
+    const lineByPeriod = new Map<string, PayrollHistoryLineItem>();
+    for (const [key, run] of runByPeriod) {
+      const li = lineByRun.get(run.id);
+      if (li) lineByPeriod.set(key, li);
+    }
+    const keys = [...new Set([...lineByPeriod.keys(), ...marks.keys(), ...breakdowns.keys()])].sort((a, b) => b.localeCompare(a));
+    return keys.map((key) => {
+      const [start, end] = key.split("|");
+      const review = breakdowns.get(key);
+      const row = buildHistoryRow(personId, emp, lineByPeriod.get(key) ?? null, review, taxLines.get(key) ?? []);
+      return { key, start, end, row, review, mark: marks.get(key), split: splitPay(row, review) };
+    });
+  }, [personId, emp, lineItems, runByPeriod, marks, breakdowns, taxLines]);
+  const hiddenRangeCount = periods.filter((p) => !isPayPeriod(p.key)).length;
+  const visible = showAllRanges ? periods : periods.filter((p) => isPayPeriod(p.key));
+
+  const totals = useMemo(() => {
+    const t = { gross: 0, net: 0, taxes: 0, deductions: 0, reimbursements: 0, regHours: 0, otHours: 0 };
+    for (const p of visible) {
+      t.gross += p.row.grossPay ?? 0;
+      t.net += p.row.totalPay ?? 0;
+      t.taxes += p.split.taxes;
+      t.deductions += p.split.deductions;
+      t.reimbursements += p.split.reimbursements;
+      t.regHours += p.review?.regularHours ?? p.row.li?.hours_worked ?? 0;
+      t.otHours += p.review?.otHours ?? p.row.li?.overtime_hours ?? 0;
+    }
+    return t;
+  }, [visible]);
+
+  const [exporting, setExporting] = useState(false);
+  const exportPerson = async () => {
+    if (!emp || visible.length === 0) return;
+    setExporting(true);
+    try {
+      const excelModule = await import("exceljs");
+      const ExcelJS = excelModule.default ?? excelModule;
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet("Payroll History");
+      ws.addRow([`Payroll History · ${emp.full_name}${emp.roleLabel ? ` · ${emp.roleLabel}` : ""}${emp.assigned_branch ? ` · ${emp.assigned_branch}` : ""}`]).font = { bold: true, size: 13 };
+      ws.addRow([]);
+      const header = ws.addRow(["Period start", "Period end", "Reviewed", "Regular hrs", "OT hrs", "Gross Pay", "Taxes", "Deductions", "Reimbursements", "Total Pay", "Paid", "In saved run"]);
+      header.font = { bold: true, color: { argb: "FFFFFFFF" } };
+      header.eachCell((c) => { c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF1E3A5F" } }; });
+      const first = ws.rowCount + 1;
+      for (const p of visible) {
+        const li = p.row.li;
+        ws.addRow([
+          p.start, p.end,
+          p.mark ? fmtStamp(p.mark.reviewedAt) : "Not reviewed",
+          p.review?.regularHours ?? li?.hours_worked ?? "",
+          p.review?.otHours ?? li?.overtime_hours ?? "",
+          p.row.grossPay ?? 0, p.split.taxes, p.split.deductions, p.split.reimbursements, p.row.totalPay ?? 0,
+          li ? (li.paid ? `Yes${li.paid_at ? ` ${fmtStamp(li.paid_at)}` : ""}` : "No") : "",
+          li ? "Yes" : "No",
+        ]);
+      }
+      const last = ws.rowCount;
+      const total = ws.addRow(["TOTAL", `${visible.length} periods`]);
+      for (const col of ["D", "E", "F", "G", "H", "I", "J"]) total.getCell(col).value = { formula: `SUM(${col}${first}:${col}${last})` };
+      total.font = { bold: true };
+      for (const col of [4, 5]) ws.getColumn(col).numFmt = "0.00";
+      for (const col of [6, 7, 8, 9, 10]) ws.getColumn(col).numFmt = '"$"#,##0.00;[Red]-"$"#,##0.00';
+      [13, 13, 14, 12, 10, 14, 12, 14, 16, 14, 16, 12].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
+      ws.views = [{ state: "frozen", ySplit: 3 }];
+      const buffer = await wb.xlsx.writeBuffer();
+      const url = URL.createObjectURL(new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `payroll_history_${(emp.full_name || "employee").replace(/[^\w]+/g, "_")}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      toast.error(`Export failed: ${err instanceof Error ? err.message : "Unknown error"}`);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const toggle = (key: string) =>
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  const cell = (n: number, tone: string) => (n >= 0.005 ? <span className={tone}>{money(n)}</span> : <span className="text-slate-600">—</span>);
+
+  if (!personId) {
+    // Nobody picked yet: everyone, A–Z or by role — click a name to open their history.
+    let lastRole = "";
+    return (
+      <div className="bg-slate-900/60 border border-white/10 rounded-xl overflow-hidden">
+        <div className="px-4 py-3 border-b border-white/10 flex flex-wrap items-center gap-3">
+          <div>
+            <h2 className="font-semibold text-sm text-white">Payroll History</h2>
+            <p className="text-xs text-slate-400">Click a name to see every pay period for them on one page.</p>
+          </div>
+          {viewSwitch}
+          <span className="ml-auto text-xs text-slate-400">{rosterShown.length} {rosterShown.length === 1 ? "person" : "people"}</span>
+        </div>
+        <div className="px-4 py-3 border-b border-white/10 flex flex-wrap items-end gap-3">
+          <label className="flex flex-col gap-1 text-[10px] uppercase tracking-wide text-slate-400">
+            Search
+            <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-slate-800 px-3 py-1.5 w-80 normal-case tracking-normal">
+              <Search className="h-4 w-4 shrink-0 text-slate-400" />
+              <input
+                value={rosterQ}
+                onChange={(e) => setRosterQ(e.target.value)}
+                placeholder="Name, role, department or branch…"
+                className="flex-1 bg-transparent text-sm text-white outline-none placeholder:text-slate-500"
+              />
+            </div>
+          </label>
+          <div className="flex flex-col gap-1 text-[10px] uppercase tracking-wide text-slate-400">
+            Sort
+            <div className="flex gap-1 rounded-lg border border-white/10 bg-slate-950/50 p-1 normal-case tracking-normal">
+              {([["name", "A–Z"], ["role", "By role"]] as const).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setRosterSort(id)}
+                  className={`rounded-md px-3 py-1 text-xs font-semibold transition ${rosterSort === id ? "bg-blue-500/20 text-blue-200 ring-1 ring-blue-400/40" : "text-slate-400 hover:bg-white/5 hover:text-slate-200"}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          {noPayrollCount > 0 && (
+            <label className="flex items-center gap-1.5 pb-2 text-xs text-slate-400 cursor-pointer" title="People with no saved payroll run line — e.g. new hires, or technicians only in Reviewed Periods">
+              <input type="checkbox" checked={showNoPayroll} onChange={(e) => setShowNoPayroll(e.target.checked)} />
+              Include people with no saved payroll ({noPayrollCount})
+            </label>
+          )}
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-white/10">
+                <th className="px-4 py-2 text-left text-xs text-slate-400 uppercase">Name</th>
+                <th className="px-3 py-2 text-left text-xs text-slate-400 uppercase">Role</th>
+                <th className="px-3 py-2 text-left text-xs text-slate-400 uppercase">Department</th>
+                <th className="px-3 py-2 text-left text-xs text-slate-400 uppercase">Branch</th>
+                <th className="px-3 py-2 text-right text-xs text-slate-400 uppercase">Periods</th>
+                <th className="px-3 py-2 text-left text-xs text-slate-400 uppercase">Latest period</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rosterShown.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="px-4 py-8 text-center text-slate-500 text-sm">No one matches.</td>
+                </tr>
+              )}
+              {rosterShown.map((r) => {
+                const header = rosterSort === "role" && r.role !== lastRole;
+                lastRole = r.role;
+                return (
+                  <Fragment key={r.id}>
+                    {header && (
+                      <tr className="bg-slate-950/40">
+                        <td colSpan={6} className="px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                          {r.role} <span className="font-normal opacity-70">· {rosterShown.filter((x) => x.role === r.role).length}</span>
+                        </td>
+                      </tr>
+                    )}
+                    <tr className="border-b border-white/5 hover:bg-white/5 cursor-pointer" onClick={() => onPersonChange(r.id)}>
+                      <td className="px-4 py-2 text-blue-300">{r.name}</td>
+                      <td className="px-3 py-2 text-slate-300">{r.role}</td>
+                      <td className="px-3 py-2 text-slate-400">{r.department || "—"}</td>
+                      <td className="px-3 py-2 text-slate-400">{r.branch || "—"}</td>
+                      <td className="px-3 py-2 text-right tabular-nums text-slate-300">{r.periods || <span className="text-slate-600">—</span>}</td>
+                      <td className="px-3 py-2 text-xs text-slate-400 whitespace-nowrap">{r.latest ? `${fmtDay(r.latest[0])} – ${fmtDay(r.latest[1])}` : "—"}</td>
+                    </tr>
+                  </Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="bg-slate-900/60 border border-white/10 rounded-xl overflow-hidden">
+      <div className="px-4 py-3 border-b border-white/10 flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          onClick={() => onPersonChange("")}
+          className="rounded-lg border border-white/10 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-white/5"
+        >
+          ← Everyone
+        </button>
+        <div>
+          <h2 className="font-semibold text-sm text-white">Payroll History</h2>
+          <p className="text-xs text-slate-400">One person, every pay period. Click a period to see what made up their pay.</p>
+        </div>
+        {viewSwitch}
+        {loading && <Loader2 className="h-4 w-4 animate-spin text-slate-400" />}
+        {emp && (
+          <span className="ml-auto text-xs text-slate-400 text-right">
+            <span className="block text-sm font-semibold text-white">{emp.full_name}</span>
+            {[emp.roleLabel || emp.department, emp.assigned_branch].filter(Boolean).join(" · ")}
+          </span>
+        )}
+      </div>
+
+      <div className="grid grid-cols-2 gap-px border-b border-white/10 bg-white/10 sm:grid-cols-3 lg:grid-cols-6">
+        {[
+          { label: "Periods", text: String(visible.length), tone: "text-white", hint: "Pay periods with a pay record for this person." },
+          { label: "Total Gross Pay", value: totals.gross, tone: "text-white", hint: "For technicians this already includes their reimbursements and deductions." },
+          { label: "Total Taxes", value: totals.taxes, tone: "text-red-300", hint: "Tax lines (MCWH, SSWH, FITW, SITW, …) taken off gross." },
+          { label: "Total Deductions", value: totals.deductions, tone: "text-red-300", hint: "Payroll deductions, custom-line deductions and pre-tax insurance." },
+          { label: "Total Reimbursements", value: totals.reimbursements, tone: "text-violet-300", hint: "Mileage and other reimbursements." },
+          { label: "Total Net Pay", value: totals.net, tone: "text-green-300", hint: "Total Pay across the periods shown." },
+        ].map((s) => (
+          <div key={s.label} className="bg-slate-900/80 px-4 py-2.5" title={s.hint}>
+            <div className="text-[10px] uppercase tracking-wide text-slate-400">{s.label}</div>
+            <div className={`mt-0.5 text-base font-semibold tabular-nums ${s.tone}`}>{s.text ?? money(s.value ?? 0)}</div>
+          </div>
+        ))}
+      </div>
+
+      <div className="px-4 py-3 border-b border-white/10 flex flex-wrap items-end gap-3">
+        <div className="flex flex-col gap-1 text-[10px] uppercase tracking-wide text-slate-400">
+          Employee
+          <PersonPicker people={people} value={personId} onChange={onPersonChange} />
+        </div>
+        {hiddenRangeCount > 0 && (
+          <label className="flex items-center gap-1.5 pb-2 text-xs text-slate-400 cursor-pointer" title="Ranges that aren't a Sunday–Saturday two-week pay period, e.g. dates picked for a one-off check">
+            <input type="checkbox" checked={showAllRanges} onChange={(e) => setShowAllRanges(e.target.checked)} />
+            Show all date ranges ({hiddenRangeCount} more)
+          </label>
+        )}
+        <button
+          type="button"
+          onClick={() => void exportPerson()}
+          disabled={exporting || !emp || visible.length === 0}
+          title="Download this person's periods as Excel"
+          className="ml-auto flex items-center gap-2 rounded-lg bg-emerald-600 px-3 py-1.5 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
+        >
+          {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+          Export Data
+        </button>
+      </div>
+
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="border-b border-white/10">
+              <th className="w-8" />
+              <th className="px-3 py-2 text-left text-xs text-slate-400 uppercase">Pay period</th>
+              <th className="px-3 py-2 text-left text-xs text-slate-400 uppercase">Reviewed</th>
+              <th className="px-3 py-2 text-right text-xs text-slate-400 uppercase">Reg hrs</th>
+              <th className="px-3 py-2 text-right text-xs text-slate-400 uppercase">OT hrs</th>
+              <th className="px-3 py-2 text-right text-xs text-slate-400 uppercase">Gross Pay</th>
+              <th className="px-3 py-2 text-right text-xs text-slate-400 uppercase">Taxes</th>
+              <th className="px-3 py-2 text-right text-xs text-slate-400 uppercase">Deductions</th>
+              <th className="px-3 py-2 text-right text-xs text-slate-400 uppercase">Reimb.</th>
+              <th className="px-3 py-2 text-right text-xs text-slate-400 uppercase">Total Pay</th>
+              <th className="px-3 py-2 text-left text-xs text-slate-400 uppercase">Paid</th>
+              <th className="px-3 py-2 text-left text-xs text-slate-400 uppercase">Note</th>
+            </tr>
+          </thead>
+          <tbody>
+            {visible.length === 0 && (
+              <tr>
+                <td colSpan={12} className="px-4 py-8 text-center text-slate-500 text-sm">
+                  {!personId ? "Pick an employee to see every pay period for them." : loading ? "Loading…" : "No payroll recorded for this person yet."}
+                </td>
+              </tr>
+            )}
+            {visible.map((p) => {
+              const open = expanded.has(p.key);
+              const li = p.row.li;
+              const regH = p.review?.regularHours ?? li?.hours_worked ?? null;
+              const otH = p.review?.otHours ?? li?.overtime_hours ?? null;
+              const note = notes.get(p.key) ?? null;
+              return (
+                <Fragment key={p.key}>
+                  <tr className="border-b border-white/5 hover:bg-white/5 cursor-pointer" onClick={() => toggle(p.key)}>
+                    <td className="pl-4 text-slate-400">{open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}</td>
+                    <td className="px-3 py-2.5 whitespace-nowrap">
+                      <div className="text-blue-300">{fmtDay(p.start)} – {fmtDay(p.end)}</div>
+                      {!li && <div className="text-[10px] text-amber-300/80">Not in saved payroll run</div>}
+                    </td>
+                    <td className="px-3 py-2.5 text-xs">
+                      {p.mark ? <span className="text-green-300">{fmtStamp(p.mark.reviewedAt)}</span> : <span className="text-slate-500">Not reviewed</span>}
+                    </td>
+                    <td className="px-3 py-2.5 text-right tabular-nums text-slate-300">{regH != null ? hrs(regH) : "—"}</td>
+                    <td className="px-3 py-2.5 text-right tabular-nums text-slate-300">{otH != null && otH > 0 ? hrs(otH) : <span className="text-slate-600">—</span>}</td>
+                    <td className="px-3 py-2.5 text-right text-slate-300">{p.row.grossPay != null ? money(p.row.grossPay) : "—"}</td>
+                    <td className="px-3 py-2.5 text-right tabular-nums">{cell(p.split.taxes, "text-red-300")}</td>
+                    <td className="px-3 py-2.5 text-right tabular-nums">{cell(p.split.deductions, "text-red-300")}</td>
+                    <td className="px-3 py-2.5 text-right tabular-nums">{cell(p.split.reimbursements, "text-violet-300")}</td>
+                    <td className="px-3 py-2.5 text-right font-semibold text-green-300">{p.row.totalPay != null ? money(p.row.totalPay) : <span className="text-slate-500 font-normal">—</span>}</td>
+                    <td className="px-3 py-2.5 text-xs whitespace-nowrap">
+                      {li ? (li.paid ? <span className="text-green-300">Paid{li.paid_at ? ` ${fmtStamp(li.paid_at)}` : ""}</span> : <span className="text-slate-500">Not paid</span>) : <span className="text-slate-600">—</span>}
+                    </td>
+                    <td className="px-3 py-2.5 text-xs whitespace-nowrap">
+                      {note ? (
+                        <span className={`inline-flex items-center gap-1 ${note.acknowledgedAt ? "text-green-300" : "text-amber-300"}`} title={note.body}>
+                          <MessageSquareWarning className="h-3.5 w-3.5" />
+                          {note.acknowledgedAt ? `Read ${fmtStamp(note.acknowledgedAt)}` : "Not read yet"}
+                        </span>
+                      ) : (
+                        <span className="text-slate-600">—</span>
+                      )}
+                    </td>
+                  </tr>
+                  {open && (
+                    <tr className="border-b border-white/5">
+                      <td colSpan={12} className="bg-slate-800/60 px-6 py-4">
+                        <PayBreakdown row={p.row} mark={p.mark} review={p.review} />
+                        <NoteToEmployee
+                          key={`${personId}|${p.key}`}
+                          row={p.row}
+                          note={note}
+                          disabledReason={notesError}
+                          periodStart={p.start}
+                          periodEnd={p.end}
+                          myProfileId={myProfileId}
+                          myName={myName}
+                          onSaved={(saved) =>
+                            setNotes((prev) => {
+                              const next = new Map(prev);
+                              if (saved) next.set(p.key, saved);
+                              else next.delete(p.key);
+                              return next;
+                            })
+                          }
+                        />
+                        <PayQuantities row={p.row} review={p.review} periodStart={p.start} periodEnd={p.end} />
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
+              );
+            })}
+          </tbody>
+          {visible.length > 1 && (
+            <tfoot>
+              <tr className="border-t border-white/15 bg-slate-900/80 font-semibold">
+                <td />
+                <td className="px-3 py-2.5 text-xs uppercase text-slate-400">Total · {visible.length} periods</td>
+                <td />
+                <td className="px-3 py-2.5 text-right tabular-nums text-slate-200">{hrs(totals.regHours)}</td>
+                <td className="px-3 py-2.5 text-right tabular-nums text-slate-200">{hrs(totals.otHours)}</td>
+                <td className="px-3 py-2.5 text-right tabular-nums text-white">{money(totals.gross)}</td>
+                <td className="px-3 py-2.5 text-right tabular-nums text-red-300">{money(totals.taxes)}</td>
+                <td className="px-3 py-2.5 text-right tabular-nums text-red-300">{money(totals.deductions)}</td>
+                <td className="px-3 py-2.5 text-right tabular-nums text-violet-300">{money(totals.reimbursements)}</td>
+                <td className="px-3 py-2.5 text-right tabular-nums text-green-300">{money(totals.net)}</td>
+                <td colSpan={2} />
+              </tr>
+            </tfoot>
+          )}
         </table>
       </div>
     </div>

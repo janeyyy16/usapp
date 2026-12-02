@@ -191,3 +191,14 @@ export async function deletePayrollReviewBreakdown(id: string): Promise<void> {
   const { error } = await supabase.from("payroll_review_breakdowns").delete().eq("id", id);
   if (error) throw new Error(friendly(error.message));
 }
+
+/** One person's rows across every period, newest first — Payroll History → By person. */
+export async function getPayrollReviewBreakdownsForProfile(profileId: string): Promise<PayrollReviewBreakdown[]> {
+  if (!profileId) return [];
+  const query = (columns: string) =>
+    supabase.from("payroll_review_breakdowns").select(columns).eq("profile_id", profileId).order("period_start", { ascending: false });
+  let { data, error } = await query(COLUMNS);
+  if (error && missingHours(error.message)) ({ data, error } = await query(BASE_COLUMNS));
+  if (error) throw new Error(friendly(error.message));
+  return (data ?? []).map(mapRow);
+}
