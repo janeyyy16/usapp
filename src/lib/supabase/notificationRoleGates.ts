@@ -46,7 +46,8 @@ export const NOTIFICATION_TRIGGERS: NotificationTrigger[] = [
     key: "truck_stock_approver",
     label: "Truck Stock Approval Request",
     description: "Who gets notified about a new Truck Stock pull/transfer request for their branch.",
-    defaultRoles: ["PARTS_MANAGER", "ADMIN", "SUPERADMIN"],
+    // Parts / Parts Team Leader too (12-02) — everyone with Parts approves for their branch.
+    defaultRoles: ["PARTS", "PARTS_TEAM_LEADER", "PARTS_MANAGER", "ADMIN", "SUPERADMIN"],
   },
   {
     key: "jotform_submission_hr",

@@ -20,26 +20,48 @@ import { supabase } from "./supabase/client";
 import { createNotification } from "./supabase/notifications";
 import { getEffectiveNotificationRoles } from "./supabase/notificationRoleGates";
 import { filterOptedIn } from "./supabase/notificationOptOuts";
+import { getPartsManagerExtraBranches, holdsBranchPartsRole, TRUCK_STOCK_BRANCH_APPROVER_ROLES } from "./supabase/partsManagerBranches";
+
+/**
+ * Whether a person handles `branch` as its Parts Manager: it's their
+ * Office Location (assigned_branch) or one of the Parts Manager Branches
+ * an Admin added for them (migration 0492). Case-insensitive.
+ */
+export function handlesBranch(
+  assignedBranch: string | null | undefined,
+  extraBranches: readonly string[] | null | undefined,
+  branch: string | null | undefined,
+): boolean {
+  const want = String(branch ?? "").trim().toLowerCase();
+  if (!want) return false;
+  return [assignedBranch, ...(extraBranches ?? [])].some((b) => String(b ?? "").trim().toLowerCase() === want);
+}
+
+// Every branch Parts role approves (12-02) — defined next to the Parts Manager Branches data.
+export { TRUCK_STOCK_BRANCH_APPROVER_ROLES, holdsBranchPartsRole };
 
 /**
  * Whether the given role/branch can approve/reject a pull request FROM
  * `sourceBranch` (the branch Truck Stock is being decremented at — that
- * branch's own Parts Manager is who actually knows whether that stock is
+ * branch's own Parts staff are who actually know whether that stock is
  * really free to give up). Admin/SuperAdmin can act on any branch, same
- * as every other approval gate in this app.
+ * as every other approval gate in this app. Parts / Parts Team Leader /
+ * Parts Manager act on their Office Location plus their Parts Manager
+ * Branches (`extraBranches`, 0492).
  */
 export function canApproveTruckStockPull(
   primaryRole: string | null | undefined,
   extraRoles: string[] | null | undefined,
   assignedBranch: string | null | undefined,
   sourceBranch: string,
+  extraBranches: readonly string[] = [],
 ): boolean {
   const all = [primaryRole, ...(extraRoles ?? [])]
     .map((r) => String(r ?? "").trim().toUpperCase())
     .filter(Boolean);
   if (all.some((r) => r === "ADMIN" || r === "SUPERADMIN")) return true;
-  if (!all.includes("PARTS_MANAGER")) return false;
-  return String(assignedBranch ?? "").trim().toLowerCase() === sourceBranch.trim().toLowerCase();
+  if (!holdsBranchPartsRole(primaryRole, extraRoles)) return false;
+  return handlesBranch(assignedBranch, extraBranches, sourceBranch);
 }
 
 /**
@@ -63,10 +85,13 @@ export function canApproveTruckStockPull(
 async function findApproverProfileIdsForBranch(branch: string): Promise<string[]> {
   const approverRoles = await getEffectiveNotificationRoles("truck_stock_approver");
   if (approverRoles.length === 0) return [];
-  const { data, error } = await supabase
-    .from("profiles")
-    .select("id, firebase_uid, role, extra_roles, assigned_branch")
-    .eq("is_active", true);
+  const [{ data, error }, extraBranches] = await Promise.all([
+    supabase
+      .from("profiles")
+      .select("id, firebase_uid, role, extra_roles, assigned_branch")
+      .eq("is_active", true),
+    getPartsManagerExtraBranches(),
+  ]);
   if (error) {
     console.warn("[truckStockNotify] findApproverProfileIdsForBranch error:", error.message);
     return [];
@@ -87,8 +112,9 @@ async function findApproverProfileIdsForBranch(branch: string): Promise<string[]
     const optedIn = await filterOptedIn(uids, "truck_stock_approver");
     return optedIn.map((uid) => idByUid.get(uid)).filter((id): id is string => Boolean(id));
   };
+  // Office Location or one of their Parts Manager Branches (0492).
   const atBranch = rows.filter(
-    (r: any) => isApprover(r) && String(r.assigned_branch ?? "").trim().toLowerCase() === branch.trim().toLowerCase()
+    (r: any) => isApprover(r) && handlesBranch(r.assigned_branch, extraBranches.get(r.id), branch)
   );
   if (atBranch.length > 0) return optedInIds(atBranch);
   // Fallback: nobody on file for this branch specifically — notify every
@@ -407,7 +433,7 @@ export async function remindTruckStockApprovers(payload: {
   senderName: string;
 }): Promise<number> {
   const recipientIds = (await findApproverProfileIdsForBranch(payload.branch)).filter((id) => id !== payload.senderId);
-  if (recipientIds.length === 0) throw new Error(`No Parts Manager on file for ${payload.branch} to remind.`);
+  if (recipientIds.length === 0) throw new Error(`No Parts staff on file for ${payload.branch} to remind.`);
   const item = `${payload.qty} × ${payload.partNo}`;
   const body =
     payload.step === "receive"

@@ -11,7 +11,8 @@ import { LOCATIONS } from "@/lib/locations";
 import { WORK_PLAN_DAYS, SLOT_OPTIONS, accessibleLocations, type WorkPlan } from "@/lib/workPlan";
 import { getUserByUsername, getCompanyUsers, type UserAccount } from "@/lib/firebase/users";
 import { getProfileByUsername, getProfileEmployeeInfo, saveProfileEmployeeInfo } from "@/lib/supabase/users";
-import { normalizeRole, isSuperAdminHolder, SUPER_ADMIN_LEVEL_ROLES } from "@/lib/roleLabels";
+import { normalizeRole, isSuperAdminHolder, isAdminOrAboveHolder, SUPER_ADMIN_LEVEL_ROLES } from "@/lib/roleLabels";
+import { getPartsManagerExtraBranchesFor, holdsBranchPartsRole, setPartsManagerExtraBranches } from "@/lib/supabase/partsManagerBranches";
 import { useAllRoleOptions } from "@/lib/customRoles";
 import { useAuth } from "@/lib/auth";
 import { usePersistedTab } from "@/lib/usePersistedTab";
@@ -557,6 +558,22 @@ function UserDetailsPage() {
   // Employee Information tab (bank, personal, home address). Stored in Supabase
   // profiles.employee_info; powers the Work Map technician house pins.
   const [employeeInfo, setEmployeeInfo] = useState<Record<string, string>>({});
+  // Parts Manager Branches (migration 0492): extra branches a Parts Manager
+  // handles besides their Office Location. Only Admin / SuperAdmin / IT can
+  // change them (the database refuses anyone else).
+  const [pmBranches, setPmBranches] = useState<string[]>([]);
+  const [originalPmBranches, setOriginalPmBranches] = useState<string[]>([]);
+  const canEditPmBranches = isAdminOrAboveHolder(viewerRole, viewerExtraRoles);
+  // Any branch Parts role (Parts / Parts Team Leader / Parts Manager) approves Truck Stock for its branches (12-02).
+  const isPartsManagerForm = holdsBranchPartsRole(null, form.roles.map((r) => normalizeRole(r)));
+  // The Office Location is always theirs — never stored as an extra.
+  const pmBranchesToSave = pmBranches.filter((b) => b.trim().toLowerCase() !== form.assignedBranch.trim().toLowerCase());
+  const branchSetKey = (list: string[]) => list.map((b) => b.trim().toLowerCase()).sort().join("|");
+  const pmBranchesDirty = branchSetKey(pmBranchesToSave) !== branchSetKey(originalPmBranches);
+  const togglePmBranch = (loc: string) =>
+    setPmBranches((prev) =>
+      prev.some((b) => b.toLowerCase() === loc.toLowerCase()) ? prev.filter((b) => b.toLowerCase() !== loc.toLowerCase()) : [...prev, loc],
+    );
 
   useEffect(() => {
     if (!ready) return;
@@ -573,6 +590,11 @@ function UserDetailsPage() {
         }
         setProfileId(p.id);
         setProfileCompanyId((p as any).company_id ?? null);
+        void getPartsManagerExtraBranchesFor(p.id).then((list) => {
+          if (cancelled) return;
+          setPmBranches(list);
+          setOriginalPmBranches(list);
+        });
         setOriginalOffDays(Array.isArray(p.off_days) ? p.off_days : []);
         setOriginalTimes({ checkIn: p.required_check_in || "", checkOut: p.required_check_out || "" });
         setOriginalEmail(p.email || "");
@@ -769,7 +791,20 @@ function UserDetailsPage() {
       } catch (e) {
         console.warn("Employee info save skipped:", e);
       }
-      setStatus("Saved.");
+      // Parts Manager Branches live in their own table (0492) — saved after
+      // the profile, so a failure here doesn't lose the rest of the edit.
+      let pmNote = "";
+      const pmChanged = canEditPmBranches && pmBranchesDirty;
+      if (pmChanged) {
+        try {
+          await setPartsManagerExtraBranches(profileId, pmBranchesToSave);
+          setOriginalPmBranches(pmBranchesToSave);
+          setPmBranches(pmBranchesToSave);
+        } catch (e) {
+          pmNote = ` But Parts Manager Branches weren't saved: ${e instanceof Error ? e.message : String(e)}`;
+        }
+      }
+      setStatus(`Saved.${pmNote}`);
       void logModuleActivity({
         module: "user-management",
         actorName: viewerDisplayName || viewerEmail || "Admin",
@@ -777,7 +812,12 @@ function UserDetailsPage() {
         targetType: "profile",
         targetId: profileId,
         targetLabel: form.displayName || newUsername || userId,
-        details: { role: primaryRole, extraRoles, isActive: form.isActive },
+        details: {
+          role: primaryRole,
+          extraRoles,
+          isActive: form.isActive,
+          ...(pmChanged && !pmNote ? { partsManagerBranches: pmBranchesToSave } : {}),
+        },
       });
       // The URL is keyed by username (userId route param) - if it just
       // changed, the address bar is now stale (a refresh would 404 via
@@ -992,6 +1032,57 @@ function UserDetailsPage() {
                       {textField("Working Hours", "workingHours", { type: "number", note: "overrides Time In/Out for meal eligibility" })}
                       {textField("Meal Time (minutes)", "mealMinutes", { type: "number" })}
                     </div>
+
+                    {/* Parts Manager Branches (0492) — shown for any branch Parts role, or if they still have some saved. */}
+                    {(isPartsManagerForm || originalPmBranches.length > 0) && (
+                      <div>
+                        <span className={labelCls}>
+                          Parts Manager Branches{" "}
+                          <span className="normal-case text-[10px] text-slate-500">
+                            (branches they handle besides their Office Location — they approve and receive Truck Stock pulls and transfers for these and get their notifications)
+                          </span>
+                        </span>
+                        {!isPartsManagerForm && (
+                          <p className="mt-1 text-xs text-amber-300">No Parts role — these do nothing unless they have Parts, Parts Team Leader or Parts Manager.</p>
+                        )}
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          {[
+                            ...(LOCATIONS as readonly string[]),
+                            ...pmBranches.filter((b) => !(LOCATIONS as readonly string[]).some((l) => l.toLowerCase() === b.toLowerCase())),
+                          ].map((loc) => {
+                            const own = !!form.assignedBranch && loc.toLowerCase() === form.assignedBranch.trim().toLowerCase();
+                            const on = own || pmBranches.some((b) => b.toLowerCase() === loc.toLowerCase());
+                            return (
+                              <button
+                                key={loc}
+                                type="button"
+                                disabled={own || !canEditPmBranches}
+                                aria-pressed={on}
+                                onClick={() => togglePmBranch(loc)}
+                                title={own ? "Office Location — always theirs" : canEditPmBranches ? (on ? "Remove" : "Add") : "Only an Admin or SuperAdmin can change this"}
+                                className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition disabled:cursor-default ${
+                                  own
+                                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                                    : on
+                                      ? "border-sky-500/50 bg-sky-500/20 text-sky-100"
+                                      : "border-white/10 bg-slate-800 text-slate-400 hover:text-slate-200 disabled:hover:text-slate-400"
+                                }`}
+                              >
+                                {loc}
+                                {own && <span className="ml-1 text-[10px] font-normal">(office)</span>}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <p className="mt-1.5 text-[11px] text-slate-500">
+                          {canEditPmBranches
+                            ? pmBranchesDirty
+                              ? "Changed — saved when you press Save."
+                              : "Click a branch to add or remove it."
+                            : "Only an Admin or SuperAdmin can change these."}
+                        </p>
+                      </div>
+                    )}
 
                     {/* Time Off Schedule */}
                     <div>

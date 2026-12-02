@@ -26,10 +26,14 @@
  *
  * Visible to everyone with Part Inventory access (a requester needs to
  * see their own request's status, not just whoever can approve it).
- * Approve/Reject only render for the SOURCE branch's Parts Manager (the
- * one giving up the stock); Mark Received only renders for the
- * DESTINATION branch's Parts Manager (a transfer's explicit toBranch,
- * or a pull's ticket.location) — see canActOn below.
+ * Approve/Reject render for a pull's SOURCE branch's Parts staff (the
+ * one giving up the stock) and a transfer's DESTINATION branch's; Mark
+ * Received renders for the DESTINATION branch's Parts staff (a
+ * transfer's explicit toBranch, or a pull's ticket.location) — see
+ * canActOn below. A branch's Parts staff = anyone with Parts / Parts Team
+ * Leader / Parts Manager (12-02: every Parts role, not just Parts Manager)
+ * whose Office Location it is, or who has it as one of their Parts Manager
+ * Branches (migration 0492). Admin / SuperAdmin can act on any branch.
  */
 
 import { useEffect, useMemo, useState } from "react";
@@ -46,8 +50,11 @@ import {
   notifyRequesterOfTransferDecision,
   notifyRequesterOfTransferReceived,
   canApproveTruckStockPull,
+  handlesBranch,
+  holdsBranchPartsRole,
   remindTruckStockApprovers,
 } from "@/lib/truckStockNotify";
+import { getPartsManagerExtraBranchesFor } from "@/lib/supabase/partsManagerBranches";
 import { RemindButton } from "@/components/RemindButton";
 import { logModuleActivity } from "@/lib/supabase/moduleActivityLog";
 import {
@@ -161,12 +168,16 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
   // highlight so it isn't just "somewhere in this list."
   const [flashId, setFlashId] = useState<string | null>(null);
 
+  // Parts Manager Branches an Admin added for me (migration 0492) — I act on these like my Office Location.
+  const [myExtraBranches, setMyExtraBranches] = useState<string[]>([]);
+
   useEffect(() => {
     if (!uid) return;
     getMyFullProfile(uid)
       .then((p) => {
         setMyProfileId(p?.profileId ?? null);
         setMyAssignedBranch(p?.assignedBranch ?? null);
+        if (p?.profileId) void getPartsManagerExtraBranchesFor(p.profileId).then(setMyExtraBranches);
       })
       .catch(() => {
         setMyProfileId(null);
@@ -184,17 +195,17 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
   // pull's toBranch is the ticket's own branch.
   const canActOn = (row: UnifiedRow) =>
     subTab === "pending"
-      ? canApproveTruckStockPull(role, extraRoles, myAssignedBranch, row.kind === "pull" ? row.branch : (row.toBranch as string))
-      : canApproveTruckStockPull(role, extraRoles, myAssignedBranch, (row.toBranch as string) ?? row.branch);
+      ? canApproveTruckStockPull(role, extraRoles, myAssignedBranch, row.kind === "pull" ? row.branch : (row.toBranch as string), myExtraBranches)
+      : canApproveTruckStockPull(role, extraRoles, myAssignedBranch, (row.toBranch as string) ?? row.branch, myExtraBranches);
 
-  // Remind bell — pings the Parts Manager of the branch whose step it is
+  // Remind bell — pings the Parts staff of the branch whose step it is
   // (same branch canActOn checks). Hidden from that branch's own Parts
-  // Manager; Admins and everyone else can send it.
+  // staff; Admins and everyone else can send it.
   const actingBranch = (row: UnifiedRow): string =>
     subTab === "pending" ? (row.kind === "pull" ? row.branch : (row.toBranch as string)) : ((row.toBranch as string) ?? row.branch);
   const isActingPartsManager = (row: UnifiedRow) =>
-    [role, ...(extraRoles ?? [])].some((r) => String(r ?? "").trim().toUpperCase() === "PARTS_MANAGER") &&
-    String(myAssignedBranch ?? "").trim().toLowerCase() === String(actingBranch(row) ?? "").trim().toLowerCase();
+    holdsBranchPartsRole(role, extraRoles) &&
+    handlesBranch(myAssignedBranch, myExtraBranches, actingBranch(row));
   const remindButton = (r: UnifiedRow) => {
     if (isActingPartsManager(r)) return null;
     const branch = actingBranch(r);
@@ -202,8 +213,8 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
     return (
       <RemindButton
         reminderKey={`truck_stock:${r.id}:${step}`}
-        label={step === "approve" ? "Remind Parts Manager" : "Remind to receive"}
-        title={`Send ${branch}'s Parts Manager a bell reminder`}
+        label={step === "approve" ? "Remind Parts" : "Remind to receive"}
+        title={`Send ${branch}'s Parts staff a bell reminder`}
         onRemind={async () => {
           const n = await remindTruckStockApprovers({
             requestId: r.id,
@@ -227,7 +238,7 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
             targetLabel: `${r.quantity} × ${r.partNo} (${r.branch}${r.toBranch ? ` → ${r.toBranch}` : ""})`,
             details: { step, branch, people: n },
           });
-          return `Reminder sent to ${branch}'s Parts Manager${n === 1 ? "" : `s (${n})`}`;
+          return `Reminder sent to ${branch}'s Parts staff (${n})`;
         }}
       />
     );
@@ -310,7 +321,7 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
         if (!part) throw new Error("That Part Transaction line no longer exists on the ticket.");
         const today = todayISO();
         const autoPo = part.poNo || `INH-${req.branch.replace(/\s+/g, "").slice(0, 4).toUpperCase()}-${Date.now().toString().slice(-6)}`;
-        const noteAdd = `Truck Stock pull approved by Parts Manager on ${today}.`;
+        const noteAdd = `Truck Stock pull approved by ${displayName || "Parts"} on ${today}.`;
         await updateTicketPart(req.partId, {
           ...part,
           partDist: `In-House (${req.branch})`,
@@ -381,7 +392,7 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
         await incrementTruckStock({ branch: req.branch, partNo: req.partNo, qty: req.quantity, createIfMissing: { storageLocation: req.storageLocation } });
         const part = await getPartById(req.partId);
         if (part && !isCancelledStatus(part.status)) {
-          const noteAdd = `Truck Stock pull rejected by Parts Manager${rejectReason ? `: ${rejectReason}` : "."}`;
+          const noteAdd = `Truck Stock pull rejected by ${displayName || "Parts"}${rejectReason ? `: ${rejectReason}` : "."}`;
           await updateTicketPart(req.partId, {
             ...part,
             status: "Need PO",
@@ -655,7 +666,7 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
                           )
                         ) : (
                           <span className="text-[11px] text-slate-500">
-                            {subTab === "pending" ? `Awaiting ${r.kind === "pull" ? r.branch : r.toBranch}'s Parts Manager` : `In transit to ${r.toBranch}`}
+                            {subTab === "pending" ? `Awaiting ${r.kind === "pull" ? r.branch : r.toBranch} Parts` : `In transit to ${r.toBranch}`}
                           </span>
                         )}
                         {remindButton(r)}
