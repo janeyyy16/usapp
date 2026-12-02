@@ -87,3 +87,18 @@ export async function getPayrollReviewDatesByPeriod(): Promise<Map<string, { las
   }
   return out;
 }
+
+/** "start|end" -> mark, every period one person was reviewed — Payroll History → By person. */
+export async function getPayrollReviewMarksForProfile(profileId: string): Promise<Map<string, PayrollReviewMark>> {
+  const out = new Map<string, PayrollReviewMark>();
+  if (!profileId) return out;
+  const { data, error } = await supabase
+    .from("payroll_review_marks")
+    .select("period_start, period_end, reviewed_at, reviewed_by_name")
+    .eq("profile_id", profileId);
+  if (error) throw new Error(error.message);
+  for (const r of (data ?? []) as Array<{ period_start: string; period_end: string; reviewed_at: string; reviewed_by_name: string | null }>) {
+    out.set(`${r.period_start}|${r.period_end}`, { reviewedAt: r.reviewed_at, reviewedByName: r.reviewed_by_name });
+  }
+  return out;
+}

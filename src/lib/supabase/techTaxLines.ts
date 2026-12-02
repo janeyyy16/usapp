@@ -140,3 +140,25 @@ export async function getTechTaxLinesForPeriod(periodStart: string, periodEnd: s
   }
   return out;
 }
+
+/** "start|end" -> one person's tax lines, every period — Payroll History → By person. */
+export async function getTechTaxLinesForProfile(profileId: string): Promise<Map<string, Pick<TechTaxLine, "label" | "mode" | "amount">[]>> {
+  const out = new Map<string, Pick<TechTaxLine, "label" | "mode" | "amount">[]>();
+  if (!profileId) return out;
+  const { data, error } = await supabase
+    .from("tech_tax_lines")
+    .select("period_start, period_end, label, mode, amount, sort_order")
+    .eq("profile_id", profileId)
+    .order("sort_order", { ascending: true })
+    .limit(5000);
+  if (error) {
+    console.error("getTechTaxLinesForProfile error:", error.message);
+    return out;
+  }
+  for (const r of (data ?? []) as { period_start: string; period_end: string; label: string; mode: string; amount: number }[]) {
+    const key = `${r.period_start}|${r.period_end}`;
+    const line = { label: r.label ?? "", mode: (r.mode === "fixed" ? "fixed" : "percent") as TechTaxMode, amount: Number(r.amount) || 0 };
+    out.set(key, [...(out.get(key) ?? []), line]);
+  }
+  return out;
+}
