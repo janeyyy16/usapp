@@ -216,6 +216,16 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
   const extensions = useMemo(() => extensionMinutes(history), [history]);
   const edits = useMemo(() => reopenEdits(history, nameOf, extensions), [history, nameOf, extensions]);
   const lockFor = (p: PayPeriod) => locks.find((l) => l.periodStart === p.start && l.periodEnd === p.end) ?? null;
+  // Periods a reopen can also be applied to: cutoff passed (locked, or already reopened).
+  const reopenable: OtherPeriod[] = periods.flatMap((p) => {
+    const l = lockFor(p);
+    const kind = lockStateOf(l, now).kind;
+    return l && (kind === "locked" || kind === "reopened") ? [{ lockId: l.id, start: p.start, end: p.end, running: kind === "reopened" }] : [];
+  });
+  const periodLabel = (lockId: string) => {
+    const l = locks.find((x) => x.id === lockId);
+    return l ? `${fmtDay(l.periodStart)} – ${fmtDay(l.periodEnd)}` : "?";
+  };
 
   const run = async (fn: () => Promise<void>) => {
     try {
@@ -267,7 +277,20 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
                     nameOf={nameOf}
                     canManage={canManage && !!companyId}
                     onSet={(iso) => run(() => setPayrollPeriodLock(companyId!, p.start, p.end, iso))}
-                    onReopen={(id, until, reason, scope) => run(() => reopenPayrollPeriod(id, until, reason, scope))}
+                    otherPeriods={reopenable.filter((o) => o.start !== p.start)}
+                    onReopen={(targets, reason, scope) => run(async () => {
+                      // One period at a time, so a failure says which ones already went through.
+                      const done: string[] = [];
+                      for (const t of targets) {
+                        try {
+                          await reopenPayrollPeriod(t.id, t.until, reason, scope);
+                          done.push(t.id);
+                        } catch (err) {
+                          const msg = err instanceof Error ? err.message : "Couldn't save.";
+                          throw new Error(`${periodLabel(t.id)}: ${msg}${done.length ? ` (already saved: ${done.map(periodLabel).join(", ")})` : ""}`);
+                        }
+                      }
+                    })}
                     onExtend={(id, until) => run(() => extendPayrollPeriodReopen(id, until))}
                     onRelock={(id) => run(() => relockPayrollPeriod(id))}
                     onRemove={(id) => run(() => deletePayrollPeriodLock(id))}
@@ -327,15 +350,20 @@ const EXTEND_PRESETS = [
   { label: "+2h", minutes: 120 },
 ];
 
-function PeriodRow({ period, lock, now, people, nameOf, canManage, onSet, onReopen, onExtend, onRelock, onRemove }: {
+type OtherPeriod = { lockId: string; start: string; end: string; running: boolean };
+
+function PeriodRow({ period, lock, now, people, nameOf, canManage, otherPeriods, onSet, onReopen, onExtend, onRelock, onRemove }: {
   period: PayPeriod;
+  /** Other periods whose cutoff has passed — offered under "Also apply to". */
+  otherPeriods: OtherPeriod[];
   lock: PayrollPeriodLock | null;
   now: Date;
   people: Person[];
   nameOf: (id: string) => string;
   canManage: boolean;
   onSet: (iso: string) => Promise<void>;
-  onReopen: (id: string, until: string, reason: string, scope: ReopenScope) => Promise<void>;
+  /** This row's lock first, then any periods ticked under "Also apply to". */
+  onReopen: (targets: { id: string; until: string }[], reason: string, scope: ReopenScope) => Promise<void>;
   onExtend: (id: string, until: string) => Promise<void>;
   onRelock: (id: string) => Promise<void>;
   onRemove: (id: string) => Promise<void>;
@@ -348,6 +376,7 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, onSet, onReop
   const [areas, setAreas] = useState<Set<PayrollLockArea>>(new Set());
   const [editors, setEditors] = useState<string[]>([]);
   const [employees, setEmployees] = useState<string[]>([]);
+  const [alsoIds, setAlsoIds] = useState<string[]>([]);
   const [extending, setExtending] = useState(false);
   const [extHours, setExtHours] = useState("");
   const [extMins, setExtMins] = useState("");
@@ -372,6 +401,7 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, onSet, onReop
   const untilToSave = () => (untilKept && state.kind === "reopened" ? state.until : centralLocalToISO(until));
   const editUnchanged =
     untilKept &&
+    alsoIds.length === 0 &&
     state.kind === "reopened" &&
     reason.trim() === (state.reason ?? "").trim() &&
     sortedKey([...areas]) === sortedKey(state.scope.areas) &&
@@ -388,7 +418,7 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, onSet, onReop
   };
   const cutoffChanged = !!cutoff && (!lock || isoToCentralLocal(lock.lockAt) !== cutoff);
   const lockingNow = cutoffChanged && Date.parse(centralLocalToISO(cutoff)) <= now.getTime();
-  const resetReopen = () => { setReopening(false); setUntil(""); setReason(""); setAreas(new Set()); setEditors([]); setEmployees([]); };
+  const resetReopen = () => { setReopening(false); setUntil(""); setReason(""); setAreas(new Set()); setEditors([]); setEmployees([]); setAlsoIds([]); };
   const toggleArea = (a: PayrollLockArea) => setAreas((prev) => {
     const next = new Set(prev);
     if (next.has(a)) next.delete(a); else next.add(a);
@@ -607,17 +637,66 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, onSet, onReop
               />
             </div>
 
+            {otherPeriods.length > 0 && (
+              <div>
+                <p className="text-[11px] text-muted-foreground mb-1.5">
+                  Also apply to <span className="opacity-70">— reopen these periods too, with the same end time, reason, areas and people</span>
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {otherPeriods.map((o) => {
+                    const on = alsoIds.includes(o.lockId);
+                    return (
+                      <label
+                        key={o.lockId}
+                        title={o.running ? "Already reopened — saving replaces its current reopen" : "Locked"}
+                        className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs cursor-pointer ${on ? "border-amber-400/50 bg-amber-500/10 text-amber-200" : "border-white/10 hover:bg-white/5"}`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={on}
+                          onChange={() => setAlsoIds((prev) => (prev.includes(o.lockId) ? prev.filter((x) => x !== o.lockId) : [...prev, o.lockId]))}
+                          className="accent-amber-500"
+                        />
+                        {fmtDay(o.start)} – {fmtDay(o.end)}
+                        {o.running ? <LockOpen className="h-3 w-3 text-amber-300" /> : <Lock className="h-3 w-3 opacity-60" />}
+                      </label>
+                    );
+                  })}
+                  {otherPeriods.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setAlsoIds(alsoIds.length === otherPeriods.length ? [] : otherPeriods.map((o) => o.lockId))}
+                      className="rounded-md border border-white/10 px-2 py-1 text-xs hover:bg-white/5"
+                    >
+                      {alsoIds.length === otherPeriods.length ? "Clear" : "Select all"}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 disabled={busy || !until || !reason.trim() || editUnchanged || Date.parse(centralLocalToISO(until || "1970-01-01T00:00")) <= now.getTime()}
                 onClick={() => void act(async () => {
-                  await onReopen(lock.id, untilToSave(), reason, { areas: [...areas], editors, employees });
+                  const others = otherPeriods.filter((o) => alsoIds.includes(o.lockId));
+                  const replacing = others.filter((o) => o.running);
+                  if (
+                    replacing.length &&
+                    !confirm(`${replacing.map((o) => `${fmtDay(o.start)} – ${fmtDay(o.end)}`).join(", ")} ${replacing.length === 1 ? "is" : "are"} already reopened. Replace ${replacing.length === 1 ? "its" : "their"} end time, reason, areas and people with these?`)
+                  ) return;
+                  // Other periods get the typed end time; only this row keeps its exact stored one.
+                  await onReopen(
+                    [{ id: lock.id, until: untilToSave() }, ...others.map((o) => ({ id: o.lockId, until: centralLocalToISO(until) }))],
+                    reason,
+                    { areas: [...areas], editors, employees },
+                  );
                   resetReopen();
                 })}
                 className="btn text-xs px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white disabled:opacity-50"
               >
-                {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : editingRunning ? "Save changes" : "Reopen"}
+                {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : `${editingRunning ? "Save changes" : "Reopen"}${alsoIds.length ? ` (${alsoIds.length + 1} periods)` : ""}`}
               </button>
               <button type="button" onClick={resetReopen} className="btn text-xs px-3 py-1.5">Cancel</button>
               <span className="text-[11px] text-muted-foreground">
