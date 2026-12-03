@@ -630,7 +630,8 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, otherPeriods,
               <PeoplePicker
                 label="Whose payroll"
                 emptyText="All employees"
-                people={people.filter((p) => p.active)}
+                people={people}
+                allowDeactivated
                 selected={employees}
                 onChange={setEmployees}
                 nameOf={nameOf}
@@ -715,16 +716,24 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, otherPeriods,
  * own tick-all), with Select all. Picked people show as chips (a count when
  * many). Empty = everyone.
  */
-function PeoplePicker({ label, emptyText, people, selected, onChange, nameOf }: {
+function PeoplePicker({ label, emptyText, people: everyone, selected, onChange, nameOf, allowDeactivated = false }: {
   label: string;
   emptyText: string;
   people: Person[];
   selected: string[];
   onChange: (ids: string[]) => void;
   nameOf: (id: string) => string;
+  /** Deactivated people can be picked too (their last payroll may still need fixing) — behind "Show deactivated", or by searching their name. */
+  allowDeactivated?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
+  const [showDeactivated, setShowDeactivated] = useState(false);
+  const deactivatedCount = allowDeactivated ? everyone.filter((p) => !p.active).length : 0;
+  const people = useMemo(
+    () => everyone.filter((p) => p.active || (allowDeactivated && (showDeactivated || q.trim() !== "" || selected.includes(p.id)))),
+    [everyone, allowDeactivated, showDeactivated, q, selected]
+  );
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
@@ -804,6 +813,12 @@ function PeoplePicker({ label, emptyText, people, selected, onChange, nameOf }: 
             {selected.length > 0 && (
               <button type="button" onClick={() => onChange([])} className="text-muted-foreground hover:text-slate-200">Clear ({selected.length})</button>
             )}
+            {deactivatedCount > 0 && (
+              <label className="ml-auto inline-flex cursor-pointer items-center gap-1.5 text-muted-foreground" title="Deactivated accounts — e.g. to fix a final paycheck. Searching a name finds them too.">
+                <input type="checkbox" checked={showDeactivated} onChange={(e) => setShowDeactivated(e.target.checked)} className="accent-amber-500" />
+                Show deactivated ({deactivatedCount})
+              </label>
+            )}
           </div>
           <div className="max-h-72 overflow-y-auto py-1 text-xs">
             {groups.length === 0 && <p className="px-3 py-2 text-muted-foreground">No one matches.</p>}
@@ -828,6 +843,7 @@ function PeoplePicker({ label, emptyText, people, selected, onChange, nameOf }: 
                     <label key={p.id} className="flex cursor-pointer items-center gap-2 py-1.5 pl-7 pr-3 hover:bg-white/5">
                       <input type="checkbox" checked={picked.has(p.id)} onChange={() => toggle(p.id)} className="accent-amber-500" />
                       <span className="flex-1 min-w-0 truncate">{p.name}</span>
+                      {!p.active && <span className="shrink-0 text-[10px] text-slate-500">deactivated</span>}
                     </label>
                   ))}
                 </div>
