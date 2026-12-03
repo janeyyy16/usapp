@@ -6,10 +6,10 @@ interface FieldStartCandidate {
 }
 
 /** Match HR's phone-linked training record before falling back to account email. */
-export function resolveTrainingRecord(
+export function resolveTrainingRecord<T extends FieldStartCandidate>(
   profile: { email: string | null; phone_number: string | null; training_end_date: string | null },
-  candidates: FieldStartCandidate[],
-): FieldStartCandidate | null {
+  candidates: T[],
+): T | null {
   const normalizePhone = (value: string | null) => {
     const digits = (value ?? "").replace(/\D/g, "");
     return digits.length === 11 && digits.startsWith("1") ? digits.slice(1) : digits;
