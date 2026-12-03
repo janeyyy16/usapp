@@ -41,7 +41,9 @@ import { useAuth } from "@/lib/auth";
 import { nowInTimezone, DEFAULT_ATTENDANCE_TIMEZONE } from "@/lib/attendanceGrace";
 import { normalizeRole, ROLE_LABELS, isJotformHrRole, getRoleDepartmentBreakdown, leadersTitleFitsRoles } from "@/lib/roleLabels";
 import { useAllRoleOptions } from "@/lib/customRoles";
-import { getCompanyUsers, getProfileEmployeeInfo, getEmployeeInfoByProfileIds, saveProfileEmployeeInfo, updateCompanyUser, getMyProfileId, getAccountCreatorsByEmail, getProfileCredentialsPreview, setTraineeAccessGranted, getUserStatusChanges, getSeparations, preloadSeparations, recordAccountStatusChange, type AccountStatusChange, type EmployeeInfo, type ProfileRow, type Separation } from "@/lib/supabase/users";
+import { getTrainingDates } from "@/lib/supabase/trainingDates";
+import { resolveTrainingRecord } from "@/lib/fieldStartDate";
+import { getCompanyUsers, getProfileEmployeeInfo, getEmployeeInfoByProfileIds, saveProfileEmployeeInfo, updateCompanyUser, getMyProfileId, getAccountCreatorsByEmail, getProfileCredentialsPreview, setTraineeAccessGranted, getUserStatusChanges, getSeparations, preloadSeparations, getTrainingEndDatesByProfileIds, recordAccountStatusChange, type AccountStatusChange, type EmployeeInfo, type ProfileRow, type Separation } from "@/lib/supabase/users";
 import { CorrectionManagerSignModal, CorrectionHrSignModal } from "@/components/CorrectionSignModals";
 import { PtoManagerSignModal, PtoHrSignModal } from "@/components/PtoSignModals";
 import { getOrCreateDmThread, sendMessage } from "@/lib/supabase/messaging";
@@ -83,6 +85,7 @@ import {
   type StatusChange,
   type FieldEdit,
   type CandidateAttemptSummary,
+  updateCandidateTrainingDates,
 } from "@/lib/supabase/hrCandidates";
 import { getAllAgentNotes, getPendingAgentNotes, reviewAgentNote, addAgentNote, deleteAgentNote, type CsrAgentNote } from "@/lib/supabase/csrAgentNotes";
 import { parseBranchAccess, LOCATIONS } from "@/lib/locations";
@@ -1685,6 +1688,15 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
   const [accountStatusChanges, setAccountStatusChanges] = useState<Map<string, AccountStatusChange>>(new Map());
   // When and why each deactivated account left — the flag next to the name (Master List status date first, else the first deactivation).
   const [separations, setSeparations] = useState<Map<string, Separation>>(new Map());
+  // Field Start (first day on the field after training) per profile — HR's
+  // Training List date, else profiles.training_end_date; same resolver the
+  // payroll detail modal uses. Shown on Master List's Current Technicians tab.
+  const [fieldStartByProfileId, setFieldStartByProfileId] = useState<Map<string, string | null>>(new Map());
+  // Where each person's Field Start lives, so an edit here writes the same
+  // record the Training List and payroll read: their HR training record
+  // (hr_candidates.training_end_date) when one matches, else their own
+  // profiles.training_end_date.
+  const [fieldStartSourceByProfileId, setFieldStartSourceByProfileId] = useState<Map<string, { candidateId: string | null; profileEnd: string | null }>>(new Map());
 
   const loadEmployees = async () => {
     setEmployeesLoading(true);
@@ -1702,6 +1714,21 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
       // base64 photoDataUrl, too heavy to pull on every profile-list load)
       // — fetch hire dates etc. for just this list in one bulk query.
       const infoByProfileId = await getEmployeeInfoByProfileIds(profiles.map((p) => p.id));
+      void (async () => {
+        const ids = profiles.map((p) => p.id);
+        const cid = profiles.find((p) => p.company_id)?.company_id;
+        const [ends, candidates] = await Promise.all([getTrainingEndDatesByProfileIds(ids), cid ? getTrainingDates(cid) : Promise.resolve([])]);
+        const dates = new Map<string, string | null>();
+        const sources = new Map<string, { candidateId: string | null; profileEnd: string | null }>();
+        for (const p of profiles) {
+          const profileEnd = ends.get(p.id) ?? null;
+          const record = resolveTrainingRecord({ email: p.email ?? null, phone_number: p.phone_number ?? null, training_end_date: profileEnd }, candidates);
+          dates.set(p.id, record?.training_end_date || profileEnd);
+          sources.set(p.id, { candidateId: record?.id ?? null, profileEnd });
+        }
+        setFieldStartByProfileId(dates);
+        setFieldStartSourceByProfileId(sources);
+      })().catch((err) => console.error("Failed to load Field Start dates:", err));
       setEmployeeInfoByProfileId(infoByProfileId);
 
       const mapped: Employee[] = profiles.map(p => {
@@ -17765,6 +17792,31 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
     }
   };
 
+  // Master List's "Field Start" column (Current Technicians) — same date
+  // the Training List's Field Start and payroll's trainee window use.
+  const handleUpdateFieldStart = async (id: string, value: string) => {
+    const employee = employees.find((e) => e.id === id);
+    const prevValue = fieldStartByProfileId.get(id) ?? null;
+    const source = fieldStartSourceByProfileId.get(id) ?? { candidateId: null, profileEnd: null };
+    const next = value || null;
+    // Clearing an HR record's date falls back to the profile's own date, as the resolver does.
+    const shown = source.candidateId ? next || source.profileEnd : next;
+    setFieldStartByProfileId((m) => new Map(m).set(id, shown));
+    try {
+      if (source.candidateId) {
+        await updateCandidateTrainingDates(source.candidateId, { trainingEndDate: next });
+      } else {
+        await updateCompanyUser(id, { trainingEndDate: next });
+        setFieldStartSourceByProfileId((m) => new Map(m).set(id, { candidateId: null, profileEnd: next }));
+      }
+      void logActivity({ action: "employee_field_start_changed", targetType: "employee", targetId: id, targetLabel: employee?.name, details: { from: prevValue, to: next } });
+    } catch (err) {
+      console.error("Failed to save Field Start date:", err);
+      setFieldStartByProfileId((m) => new Map(m).set(id, prevValue));
+      window.alert(`Couldn't save ${employee?.name ?? "this person"}'s Field Start date: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
   // Master List's "Separation Date" column — writes employee_info.
   // employmentStatusDate, the same field persistEmployeeStatus auto-stamps
   // with "today" the moment Status flips to Inactive/Terminated/Resigned
@@ -18665,7 +18717,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
   // TicketColumnFilter component and pattern TicketList.tsx already
   // established for its own column filters.
   const MASTER_LIST_COLUMN_FILTER_KEYS = [
-    "status", "startDate", "separationDate", "name", "phone", "address", "department", "position",
+    "status", "startDate", "fieldStart", "separationDate", "name", "phone", "address", "department", "position",
     "hoursOfWork", "totalWorkHours", "mealTime", "sickLeave", "vacationLeave",
     "tierLevel", "employmentStatus", "warnings",
   ] as const;
@@ -18679,6 +18731,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
   const masterListColumnValueGetters: Record<MasterListColumnFilterKey, (e: Employee) => string> = {
     status: (e) => (e.status ? e.status.charAt(0).toUpperCase() + e.status.slice(1) : ""),
     startDate: (e) => e.startDate || "",
+    fieldStart: (e) => fieldStartByProfileId.get(e.id) || "",
     separationDate: (e) => e.terminationDate || "",
     name: (e) => e.name || "",
     phone: (e) => e.phone || "",
@@ -18736,6 +18789,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
       ...(showBranch ? [{ header: "Branch", get: (e: Employee) => e.branch || "" }] : []),
       { header: "Status", get: v.status },
       { header: "Start Date", get: v.startDate },
+      ...(showTier ? [{ header: "Field Start Date", get: v.fieldStart }] : []),
       { header: "Separation Date", get: v.separationDate },
       { header: "Name", get: v.name },
       { header: "Email", get: (e) => e.email || "" },
@@ -21723,7 +21777,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
           const showBranchColumn = masterListDept === "Parts Manager and Parts";
           const showTierColumn = masterListDept === "Current Technicians";
           const showAccessColumn = masterListDept === MASTER_LIST_TRAINEE_TAB;
-          const colCount = (showBranchColumn ? 16 : 15) + (showTierColumn ? 1 : 0) + (showAccessColumn ? 1 : 0);
+          const colCount = (showBranchColumn ? 16 : 15) + (showTierColumn ? 2 : 0) + (showAccessColumn ? 1 : 0);
           return (
         <div className="overflow-x-auto">
           <table className="w-full text-[11px]">
@@ -21732,6 +21786,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
                 {showBranchColumn && <th className="px-2 py-1.5 text-left text-[10px] text-muted-foreground uppercase">Branch</th>}
                 <th className="px-2 py-1.5 text-left text-[10px] text-muted-foreground uppercase">Status{renderMasterListColFilter("status", "Status")}</th>
                 <th className="px-2 py-1.5 text-left text-[10px] text-muted-foreground uppercase" title="Editable — writes the employee's hire date">Start Date{renderMasterListColFilter("startDate", "Start Date")}</th>
+                {showTierColumn && <th className="px-2 py-1.5 text-left text-[10px] text-muted-foreground uppercase" title="Editable — first day on the field after training. Same date as the Training List's Field Start and payroll's trainee window.">Field Start{renderMasterListColFilter("fieldStart", "Field Start")}</th>}
                 <th className="px-2 py-1.5 text-left text-[10px] text-muted-foreground uppercase" title="Editable — when this employee actually left. Auto-stamped with today's date the moment Status is set to Inactive/Terminated/Resigned; correct it here if that happened after the fact.">Separation Date{renderMasterListColFilter("separationDate", "Separation Date")}</th>
                 <th className="px-2 py-1.5 text-left text-[10px] text-muted-foreground uppercase">Name{renderMasterListColFilter("name", "Name")}</th>
                 <th className="px-2 py-1.5 text-left text-[10px] text-muted-foreground uppercase" title="Editable — writes profiles.phone_number">Phone{renderMasterListColFilter("phone", "Phone")}</th>
@@ -21866,6 +21921,20 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
                           className="glass-input text-[11px] py-0.5 px-1 rounded-md w-[110px]"
                         />
                       </td>
+                      {showTierColumn && (
+                        <td className="px-2 py-1">
+                          <input
+                            key={`${employee.id}:fs:${fieldStartByProfileId.get(employee.id) || ""}`}
+                            type="date"
+                            defaultValue={fieldStartByProfileId.get(employee.id) || ""}
+                            onBlur={(e) => {
+                              const v = e.target.value;
+                              if (v !== (fieldStartByProfileId.get(employee.id) || "")) void handleUpdateFieldStart(employee.id, v);
+                            }}
+                            className="glass-input text-[11px] py-0.5 px-1 rounded-md w-[110px]"
+                          />
+                        </td>
+                      )}
                       <td className="px-2 py-1">
                         {employee.status === "active" ? (
                           <span className="text-slate-600 italic text-[10px]">—</span>
