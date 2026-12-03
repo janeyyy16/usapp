@@ -271,7 +271,9 @@ export async function getCompanyFlashTechTrips(): Promise<FlashTechTrip[]> {
         "id, technician_profile_id, technician_name, technician_phone, technician_email, origin_location, destination_location, start_date, end_date, notes, car_rental_needed, created_by, created_by_name, created_at, " +
           "tier_level, lodging_start_date, lodging_end_date, hotel_name, hotel_address, hotel_rate, hotel_confirmation, " +
           "rental_car, rental_start_date, rental_end_date, rental_rate, vehicle_type, other_expenses, " +
-          "receipt_paths, trip_type, status, " +
+          // status_override (0265): without it mapTripRow never sees a manual
+          // status, so a Cancelled trip came back as Upcoming/Open on reload.
+          "receipt_paths, trip_type, status, status_override, " +
           "alt_hotel_requested, alt_lodging_start_date, alt_lodging_end_date, alt_hotel_address, alt_hotel_rate, alt_hotel_confirmation"
       )
       .order("start_date", { ascending: true })

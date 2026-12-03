@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
-import { ChevronLeft, ChevronRight, RefreshCw, Plus, X, Trash2, CalendarDays, Table2, Paperclip, Loader2, Car, Users, Check, Minus, Building2, Search, Filter, Mail } from "lucide-react";
+import { ChevronLeft, ChevronRight, RefreshCw, Plus, X, Trash2, CalendarDays, Table2, Paperclip, Loader2, Car, Users, Check, Minus, Building2, Search, Filter, Mail, DollarSign } from "lucide-react";
+import { FlashTechPayTab } from "@/components/FlashTechPayTab";
 import type { ModuleDef, SubModuleDef } from "@/lib/modules";
 import { useAuth } from "@/lib/auth";
 import { useSmartBack } from "@/hooks/useSmartBack";
@@ -337,7 +338,8 @@ export function FlashTechCalendarPage({ mod, sub, embedded }: Props) {
       setTestingFlashTechAlerts(false);
     }
   };
-  const [view, setView] = useState<"calendar" | "tracker" | "availability">("calendar");
+  // "pay" = Flash Pay (FlashTechPayTab, migration 0496) — Accounting / Admin / Super Admin only.
+  const [view, setView] = useState<"calendar" | "tracker" | "availability" | "pay">("calendar");
   // Which Check-Out Alert tile (0-7 days left) the Tracker is currently
   // filtered to, if any — click a tile to narrow the table to just those
   // technicians, click it again (or the "Clear" pill) to go back to
@@ -940,12 +942,23 @@ export function FlashTechCalendarPage({ mod, sub, embedded }: Props) {
           >
             <Users className="h-3.5 w-3.5" /> Flash Tech List
           </button>
+          {canManage && (
+            <button
+              type="button"
+              onClick={() => setView("pay")}
+              className={`btn text-sm px-3 py-1.5 inline-flex items-center gap-1.5 ${view === "pay" ? "bg-primary/20 text-primary" : ""}`}
+            >
+              <DollarSign className="h-3.5 w-3.5" /> Flash Pay
+            </button>
+          )}
         </div>
+
+        {view === "pay" && canManage && <FlashTechPayTab trips={trips} users={users} canEdit={canManage} displayName={displayName ?? null} />}
 
         {/* Connect Gmail + who gets emailed when a trip auto-turns Open —
             the actual send happens on the server's hourly cron
             (flashTechOpenAlerts.ts), this is just connect + recipient. */}
-        <div className="panel mb-4 p-3">
+        <div className={`panel mb-4 p-3 ${view === "pay" ? "hidden" : ""}`}>
           <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center gap-2 px-3 py-2 bg-slate-900/50 border border-white/10 rounded-lg text-sm w-fit">
               <Mail className={`h-4 w-4 shrink-0 ${flashTechGmailStatus?.connected ? "text-green-400" : "text-slate-500"}`} />
