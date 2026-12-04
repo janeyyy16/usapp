@@ -49,6 +49,7 @@ import {
   notifyPartsManagerOfPullInTransit,
   notifyRequesterOfTransferDecision,
   notifyRequesterOfTransferReceived,
+  notifySourceBranchOfTransfer,
   canApproveTruckStockPull,
   handlesBranch,
   holdsBranchPartsRole,
@@ -391,6 +392,18 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
           reviewerId: myProfileId,
           requestId: req.id,
         });
+        // The branch it ships from: send it now.
+        void notifySourceBranchOfTransfer({
+          stage: "approved",
+          actorName: displayName || "Parts Manager",
+          actorId: myProfileId,
+          partNo: req.partNo,
+          qty: req.quantity,
+          fromBranch: req.fromBranch,
+          toBranch: req.toBranch,
+          requestId: req.id,
+          skip: [req.requestedBy],
+        });
       }
       await load();
     } catch (err) {
@@ -446,6 +459,19 @@ export function TruckStockRequestsPanel({ highlightRequestId }: { highlightReque
           reviewerName: displayName,
           reviewerId: myProfileId,
           requestId: req.id,
+        });
+        // The branch it would have shipped from: the units are back on its Truck Stock.
+        void notifySourceBranchOfTransfer({
+          stage: "rejected",
+          actorName: displayName || "Parts Manager",
+          actorId: myProfileId,
+          partNo: req.partNo,
+          qty: req.quantity,
+          fromBranch: req.fromBranch,
+          toBranch: req.toBranch,
+          reason: rejectReason,
+          requestId: req.id,
+          skip: [req.requestedBy],
         });
       }
       setRejectTarget(null);

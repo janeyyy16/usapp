@@ -82,7 +82,8 @@ export function canApproveTruckStockPull(
  * approve anything" rule is a separate authorization check, not a
  * notification-routing one, and stays as-is.
  */
-async function findApproverProfileIdsForBranch(branch: string): Promise<string[]> {
+async function findApproverProfileIdsForBranch(branch: string, opts: { fallback?: boolean } = {}): Promise<string[]> {
+  const fallback = opts.fallback ?? true;
   const approverRoles = await getEffectiveNotificationRoles("truck_stock_approver");
   if (approverRoles.length === 0) return [];
   const [{ data, error }, extraBranches] = await Promise.all([
@@ -117,6 +118,7 @@ async function findApproverProfileIdsForBranch(branch: string): Promise<string[]
     (r: any) => isApprover(r) && handlesBranch(r.assigned_branch, extraBranches.get(r.id), branch)
   );
   if (atBranch.length > 0) return optedInIds(atBranch);
+  if (!fallback) return [];
   // Fallback: nobody on file for this branch specifically — notify every
   // company-wide approver-role holder instead.
   return optedInIds(rows.filter(isApprover));
@@ -318,7 +320,11 @@ export async function notifyRequesterOfPullReceived(payload: {
 // notifyPartsManagerOfPullRequest below.
 const TRANSFER_LINK = "/m/parts/part-inventory?tab=truck-stock-requests";
 
-/** Ping the destination branch's Parts Manager(s) that a transfer request needs review. Fire-and-forget. */
+/**
+ * Ping the destination branch's Parts Manager(s) that a transfer request
+ * needs review — and the source branch's own Parts people that its units
+ * were just set aside for it (notifySourceBranchOfTransfer). Fire-and-forget.
+ */
 export async function notifyPartsManagerOfTransferRequest(payload: {
   actorName: string;
   partNo: string;
@@ -327,9 +333,9 @@ export async function notifyPartsManagerOfTransferRequest(payload: {
   toBranch: string;
   requestId?: string;
 }): Promise<void> {
+  let recipientIds: string[] = [];
   try {
-    const recipientIds = await findApproverProfileIdsForBranch(payload.toBranch);
-    if (recipientIds.length === 0) return;
+    recipientIds = await findApproverProfileIdsForBranch(payload.toBranch);
     const body =
       `${payload.actorName} requested to transfer ${payload.qty} × ${payload.partNo} from ${payload.fromBranch} ` +
       `to ${payload.toBranch}. Needs your approval.`;
@@ -347,6 +353,80 @@ export async function notifyPartsManagerOfTransferRequest(payload: {
     );
   } catch (err) {
     console.warn("[truckStockNotify] notifyPartsManagerOfTransferRequest skipped:", err);
+  }
+  // The requester isn't told about their own request.
+  let requesterId: string | null = null;
+  if (payload.requestId) {
+    try {
+      const { data } = await supabase.from("truck_stock_transfer_requests").select("requested_by").eq("id", payload.requestId).maybeSingle();
+      requesterId = (data as { requested_by?: string | null } | null)?.requested_by ?? null;
+    } catch {
+      // Not knowing who asked only means they might get the heads-up too.
+    }
+  }
+  await notifySourceBranchOfTransfer({
+    stage: "requested",
+    actorName: payload.actorName,
+    partNo: payload.partNo,
+    qty: payload.qty,
+    fromBranch: payload.fromBranch,
+    toBranch: payload.toBranch,
+    requestId: payload.requestId,
+    skip: [...recipientIds, requesterId],
+  });
+}
+
+/**
+ * A transfer's SOURCE branch — where the units come off Truck Stock and ship
+ * from — hears about it too (before 12-04 only the destination's approvers
+ * did, so the branch that has to send the part never knew):
+ *   requested → the units are set aside off its Truck Stock; send once approved
+ *   approved  → send them now
+ *   rejected  → they're back on its Truck Stock
+ * Only people who handle that branch (Office Location or Parts Manager
+ * Branches, the "Truck Stock Approval Request" roles) — never the company-wide
+ * fallback — and nobody in `skip` (already told about this, or who did it).
+ * Fire-and-forget.
+ */
+export async function notifySourceBranchOfTransfer(payload: {
+  stage: "requested" | "approved" | "rejected";
+  actorName: string;
+  actorId?: string | null;
+  partNo: string;
+  qty: number;
+  fromBranch: string;
+  toBranch: string;
+  reason?: string;
+  requestId?: string;
+  skip?: (string | null | undefined)[];
+}): Promise<void> {
+  try {
+    const skip = new Set([payload.actorId, ...(payload.skip ?? [])].filter(Boolean) as string[]);
+    const recipientIds = (await findApproverProfileIdsForBranch(payload.fromBranch, { fallback: false })).filter((id) => !skip.has(id));
+    if (recipientIds.length === 0) return;
+    const units = `${payload.qty} × ${payload.partNo}`;
+    const body =
+      payload.stage === "requested"
+        ? `${payload.actorName} requested ${units} from ${payload.fromBranch} for ${payload.toBranch} — it's set aside off ${payload.fromBranch}'s Truck Stock. ` +
+          `${payload.toBranch}'s Parts Manager approves it; then send it to ${payload.toBranch}.`
+        : payload.stage === "approved"
+          ? `Transfer approved by ${payload.actorName}: send ${units} from ${payload.fromBranch} to ${payload.toBranch}.`
+          : `Transfer of ${units} from ${payload.fromBranch} to ${payload.toBranch} was rejected by ${payload.actorName}` +
+            `${payload.reason ? ` (${payload.reason})` : ""} — ${payload.qty === 1 ? "it's" : "they're"} back on ${payload.fromBranch}'s Truck Stock.`;
+    const linkTo = payload.requestId ? `${TRANSFER_LINK}&requestId=${encodeURIComponent(payload.requestId)}` : TRANSFER_LINK;
+    await Promise.all(
+      recipientIds.map((id) =>
+        createNotification({
+          recipientId: id,
+          senderId: payload.actorId ?? null,
+          senderName: payload.actorName,
+          body,
+          linkTo,
+        }).catch((e) => console.warn("[truckStockNotify] notify source branch failed:", e)),
+      ),
+    );
+  } catch (err) {
+    console.warn("[truckStockNotify] notifySourceBranchOfTransfer skipped:", err);
   }
 }
 
