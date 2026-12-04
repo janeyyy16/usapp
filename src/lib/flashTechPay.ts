@@ -3,10 +3,12 @@
  * the rules, the Google Sheet reader and the week rows. No database calls
  * here (that's src/lib/supabase/flashTechPay.ts), so it's all testable.
  *
- * Mileage: miles (the technician to the branch they're covering) × the
- * company's Car IQ mileage rate — $0.20 with Car IQ, $0.50 without
- * (companySettings.ts's getCarIqMileageRates). Car IQ comes from the Car IQ
- * history as of the week's last day; a rate typed on the row wins.
+ * Mileage: miles (the technician to the branch they're covering) × their
+ * Car IQ rate, both from Accounting → Car IQ and never set on Flash Pay:
+ * Has Car IQ / No Car IQ as of the week's last day (the Car IQ history, else
+ * the current setting — same as Daily Mileage), priced at the rates in
+ * effect that day (the dated rate changes, companySettings.ts's
+ * carIqRatesOn). Not set on the Car IQ page = no rate.
  *
  * Ticket bonus (owner, 12-03): the week's tickets ÷ 5 is the average a day;
  * 4–4.9 pays $5 a ticket, 5–6.9 pays $10, 7 or more pays $15, under 4
@@ -467,16 +469,12 @@ export function flashTripCar(t: {
 }
 
 /**
- * A week's car for a person. `kind` is what's shown: the Car dropdown's pick
- * when one is saved, else the trips' (every trip of theirs that week, the
- * most rental-like one deciding). null = no trip and nothing picked.
+ * What a person's Flash Tech trips that week say about the car (every trip
+ * of theirs that week, the most rental-like one deciding) — shown under the
+ * Car IQ status, never picked on Flash Pay. null = no trip that week.
  */
 export interface FlashRowCar {
   kind: FlashCarKind | null;
-  /** What the trips say, whatever was picked. */
-  tripKind: FlashCarKind | null;
-  /** Picked from the dropdown (saved on the row). */
-  picked: boolean;
   trips: { trip: FlashPayTrip; car: FlashTripCar }[];
 }
 const CAR_RANK: Record<FlashCarKind, number> = { own: 0, needed: 1, company: 2, rental: 3 };
@@ -491,7 +489,7 @@ export interface FlashPayRow {
   periodEnd: string;
   /** Listed because of a Flash Tech trip that week. */
   trip: FlashPayTrip | null;
-  /** Rental or not, from their trips this week. */
+  /** Rental or not, from their trips this week (information only). */
   car: FlashRowCar;
   area: string | null;
   areaAuto: boolean;
@@ -500,8 +498,9 @@ export interface FlashPayRow {
   milesAuto: boolean;
   /** The week the carried miles came from. */
   milesFrom: { start: string; end: string } | null;
+  /** The Car IQ rate for the week (the Car IQ page's status and rates); null when Car IQ isn't set. */
   rate: number | null;
-  rateAuto: boolean;
+  /** Has Car IQ / No Car IQ as of the week's last day; null = not set on the Car IQ page. */
   carIq: boolean | null;
   tickets: number | null;
   /** From payroll's "Week N Minor" line. */
@@ -537,8 +536,9 @@ const overlapDays = (t: { start: string; end: string }, start: string, end: stri
 /**
  * The pay period's rows, a group per week (plus any other saved span inside
  * it): everyone saved for that week, and everyone on a Flashtech trip that
- * week. A blank field is filled from the trip (area), Car IQ (rate),
- * payroll's Minor line (tickets) and — for miles — the latest earlier week
+ * week. The rate always comes from Car IQ (`carIq` status × `ratesOn` that
+ * day — a rate saved on the row is ignored). A blank field is filled from the
+ * trip (area), payroll's Minor line (tickets) and — for miles — the latest earlier week
  * on the same route (same origin and destination, e.g. Little Rock → St.
  * Louis on a later trip too); a different origin to the same branch is a
  * different distance, so it isn't carried. `saved` may include earlier
@@ -550,10 +550,12 @@ export function buildFlashPayGroups(args: {
   trips: readonly FlashPayTrip[];
   saved: readonly FlashPaySaved[];
   payroll: ReadonlyMap<string, FlashPayrollBucket>;
+  /** Has Car IQ on `date` (Car IQ page); null = not set. */
   carIq: (profileId: string, date: string) => boolean | null;
-  rates: { with: number; without: number };
+  /** The Car IQ rates in effect on `date` (Car IQ page's dated rate changes). */
+  ratesOn: (date: string) => { with: number; without: number };
 }): FlashPayGroup[] {
-  const { periodStart, periodEnd, trips, saved, payroll, carIq, rates } = args;
+  const { periodStart, periodEnd, trips, saved, payroll, carIq, ratesOn } = args;
   const spans: { start: string; end: string; week: number | null }[] = [];
   for (let s = periodStart, n = 1; s <= periodEnd; s = addDaysISO(s, 7), n++) {
     const e = addDaysISO(s, 6);
@@ -621,8 +623,8 @@ export function buildFlashPayGroups(args: {
         }
       }
       const car = p.profileId ? carIq(p.profileId, span.end) : null;
-      const autoRate = car == null ? null : car ? rates.with : rates.without;
-      const rate = s?.mileageRate ?? autoRate;
+      const weekRates = ratesOn(span.end);
+      const rate = car == null ? null : car ? weekRates.with : weekRates.without;
       const bucket = p.profileId ? payroll.get(flashSpanKey(p.profileId, span.start, span.end)) : undefined;
       const payrollTickets = bucket && bucket.minor.length ? bucket.minor.reduce((a, b) => a + b, 0) : null;
       const tickets = s?.tickets ?? payrollTickets;
@@ -639,14 +641,13 @@ export function buildFlashPayGroups(args: {
         periodStart: span.start,
         periodEnd: span.end,
         trip: p.trip,
-        car: { kind: s?.car ?? carKind, tripKind: carKind, picked: s?.car != null, trips: carTrips },
+        car: { kind: carKind, trips: carTrips },
         area,
         areaAuto: s?.area == null && area != null,
         miles,
         milesAuto,
         milesFrom,
         rate,
-        rateAuto: s?.mileageRate == null && rate != null,
         carIq: car,
         tickets,
         ticketsAuto: s?.tickets == null && tickets != null,
