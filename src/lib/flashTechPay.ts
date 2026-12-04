@@ -408,6 +408,8 @@ export interface FlashPaySaved {
   days: number | null;
   allowance: number | null;
   notes: string | null;
+  /** The Car dropdown (migration 0497) — wins over what the trip says; null/undefined = the trip's. */
+  car?: "rental" | "company" | "own" | null;
   /** Who last saved the row (typed or imported) and when. */
   updatedByName?: string | null;
   updatedAt?: string | null;
@@ -422,7 +424,62 @@ export interface FlashPayTrip {
   destination: string;
   start: string;
   end: string;
+  /** What they drove on this trip (flashTripCar). */
+  car?: FlashTripCar;
 }
+
+/**
+ * rental: a rental is on the trip (a rental company other than N/A, rental
+ *   dates, a rate, or a Car Rental expense with an amount).
+ * needed: the trip says a rental is needed, but none of that is filled in.
+ * company: Rental Car says Company car / vehicle.
+ * own: nothing about a rental — their own car.
+ */
+export type FlashCarKind = "rental" | "needed" | "company" | "own";
+export interface FlashTripCar {
+  kind: FlashCarKind;
+  /** The Rental Car field as typed ("Enterprise"), when it names one. */
+  company: string | null;
+  start: string | null;
+  end: string | null;
+  rate: number | null;
+  /** The trip's Car Rental expense amount, when above 0. */
+  expense: number | null;
+}
+
+export function flashTripCar(t: {
+  carRentalNeeded?: boolean | null;
+  rentalCar?: string | null;
+  rentalStartDate?: string | null;
+  rentalEndDate?: string | null;
+  rentalRate?: number | null;
+  /** The trip's transportation expense, when it's a Car Rental one. */
+  rentalExpense?: number | null;
+}): FlashTripCar {
+  const typed = (t.rentalCar ?? "").trim();
+  const none = !typed || /^(n\/?a|none|no|-+)$/i.test(typed);
+  const rate = t.rentalRate != null && t.rentalRate > 0 ? t.rentalRate : null;
+  const expense = t.rentalExpense != null && t.rentalExpense > 0 ? t.rentalExpense : null;
+  const base = { company: none ? null : typed, start: t.rentalStartDate || null, end: t.rentalEndDate || null, rate, expense };
+  if (/company/i.test(typed)) return { kind: "company", ...base };
+  if (!none || base.start || rate != null || expense != null) return { kind: "rental", ...base };
+  return { kind: t.carRentalNeeded ? "needed" : "own", ...base };
+}
+
+/**
+ * A week's car for a person. `kind` is what's shown: the Car dropdown's pick
+ * when one is saved, else the trips' (every trip of theirs that week, the
+ * most rental-like one deciding). null = no trip and nothing picked.
+ */
+export interface FlashRowCar {
+  kind: FlashCarKind | null;
+  /** What the trips say, whatever was picked. */
+  tripKind: FlashCarKind | null;
+  /** Picked from the dropdown (saved on the row). */
+  picked: boolean;
+  trips: { trip: FlashPayTrip; car: FlashTripCar }[];
+}
+const CAR_RANK: Record<FlashCarKind, number> = { own: 0, needed: 1, company: 2, rental: 3 };
 
 export interface FlashPayRow {
   /** Person + period, stable across reloads. */
@@ -434,6 +491,8 @@ export interface FlashPayRow {
   periodEnd: string;
   /** Listed because of a Flash Tech trip that week. */
   trip: FlashPayTrip | null;
+  /** Rental or not, from their trips this week. */
+  car: FlashRowCar;
   area: string | null;
   areaAuto: boolean;
   miles: number | null;
@@ -567,6 +626,11 @@ export function buildFlashPayGroups(args: {
       const bucket = p.profileId ? payroll.get(flashSpanKey(p.profileId, span.start, span.end)) : undefined;
       const payrollTickets = bucket && bucket.minor.length ? bucket.minor.reduce((a, b) => a + b, 0) : null;
       const tickets = s?.tickets ?? payrollTickets;
+      const carTrips = trips
+        .filter((t) => flashPersonKey(t.profileId, t.name) === key && overlapDays(t, span.start, span.end) > 0)
+        .sort((a, b) => a.start.localeCompare(b.start))
+        .map((t) => ({ trip: t, car: t.car ?? flashTripCar({}) }));
+      const carKind = carTrips.reduce<FlashCarKind | null>((k, x) => (k == null || CAR_RANK[x.car.kind] > CAR_RANK[k] ? x.car.kind : k), null);
       return {
         key: `${key}|${span.start}|${span.end}`,
         saved: s,
@@ -575,6 +639,7 @@ export function buildFlashPayGroups(args: {
         periodStart: span.start,
         periodEnd: span.end,
         trip: p.trip,
+        car: { kind: s?.car ?? carKind, tripKind: carKind, picked: s?.car != null, trips: carTrips },
         area,
         areaAuto: s?.area == null && area != null,
         miles,

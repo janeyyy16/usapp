@@ -10,10 +10,17 @@ import type { FlashPaySaved, FlashPayrollLine, FlashSheetRow } from "@/lib/flash
 import { flashPersonKey } from "@/lib/flashTechPay";
 
 const PAGE = 1000;
-const COLUMNS = "id, profile_id, technician_name, period_start, period_end, area, miles, mileage_rate, tickets, days, allowance, notes, updated_by_name, updated_at";
+const COLUMNS_0496 = "id, profile_id, technician_name, period_start, period_end, area, miles, mileage_rate, tickets, days, allowance, notes, updated_by_name, updated_at";
+/** False once a read shows migration 0497 (the Car choice) isn't in yet — the page then works without it. */
+let hasCar = true;
+const cols = () => (hasCar ? `${COLUMNS_0496}, car` : COLUMNS_0496);
+const carMissing = (m: string) => /\bcar\b/.test(m) && /(does not exist|schema cache|could not find)/i.test(m);
 
 export const FLASH_PAY_MIGRATION_HINT = "Run migration 0496_flash_tech_pay.sql in Supabase first — Flash Pay has nowhere to save until then.";
-const friendly = (m: string) => (/flash_tech_pay/.test(m) && /(does not exist|schema cache|could not find)/i.test(m) ? FLASH_PAY_MIGRATION_HINT : m);
+export const FLASH_CAR_MIGRATION_HINT = "Run migration 0497_flash_tech_pay_car.sql in Supabase first — the Car choice has nowhere to save until then.";
+const friendly = (m: string) =>
+  carMissing(m) ? FLASH_CAR_MIGRATION_HINT : /flash_tech_pay/.test(m) && /(does not exist|schema cache|could not find)/i.test(m) ? FLASH_PAY_MIGRATION_HINT : m;
+const CAR_VALUES = new Set(["rental", "company", "own"]);
 
 const num = (v: unknown): number | null => (v == null || v === "" ? null : Number.isFinite(Number(v)) ? Number(v) : null);
 
@@ -31,6 +38,7 @@ function mapRow(r: any): FlashPaySaved {
     days: num(r.days),
     allowance: num(r.allowance),
     notes: r.notes ?? null,
+    car: CAR_VALUES.has(r.car) ? (r.car as FlashPaySaved["car"]) : null,
     updatedByName: r.updated_by_name ?? null,
     updatedAt: r.updated_at ?? null,
   };
@@ -74,12 +82,16 @@ export async function getFlashTechPayRows(from: string, to: string): Promise<Fla
   for (let at = 0; ; at += PAGE) {
     const { data, error } = await supabase
       .from("flash_tech_pay")
-      .select(COLUMNS)
+      .select(cols())
       .lte("period_start", to)
       .gte("period_end", from)
       .order("period_start", { ascending: true })
       .order("id", { ascending: true })
       .range(at, at + PAGE - 1);
+    if (error && hasCar && carMissing(error.message)) {
+      hasCar = false;
+      return getFlashTechPayRows(from, to);
+    }
     if (error) throw new Error(friendly(error.message));
     all.push(...(data ?? []).map(mapRow));
     if (!data || data.length < PAGE) break;
@@ -103,10 +115,16 @@ export interface FlashPayFields {
   days?: number | null;
   allowance?: number | null;
   notes?: string | null;
+  /** The Car dropdown: null = back to what the trip says. */
+  car?: "rental" | "company" | "own" | null;
 }
 
 function toDb(f: FlashPayFields): Record<string, unknown> {
   const o: Record<string, unknown> = {};
+  if (f.car !== undefined) {
+    if (!hasCar) throw new Error(FLASH_CAR_MIGRATION_HINT);
+    o.car = f.car;
+  }
   if (f.area !== undefined) o.area = f.area?.trim() || null;
   if (f.miles !== undefined) o.miles = f.miles;
   if (f.mileageRate !== undefined) o.mileage_rate = f.mileageRate;
@@ -118,9 +136,13 @@ function toDb(f: FlashPayFields): Record<string, unknown> {
 }
 
 async function findRow(key: FlashPayKey): Promise<FlashPaySaved | null> {
-  let q = supabase.from("flash_tech_pay").select(COLUMNS).eq("period_start", key.periodStart).eq("period_end", key.periodEnd);
+  let q = supabase.from("flash_tech_pay").select(cols()).eq("period_start", key.periodStart).eq("period_end", key.periodEnd);
   q = key.profileId ? q.eq("profile_id", key.profileId) : q.is("profile_id", null);
   const { data, error } = await q.limit(50);
+  if (error && hasCar && carMissing(error.message)) {
+    hasCar = false;
+    return findRow(key);
+  }
   if (error) throw new Error(friendly(error.message));
   const rows = (data ?? []).map(mapRow);
   const want = flashPersonKey(key.profileId, key.technicianName);
@@ -131,7 +153,7 @@ async function findRow(key: FlashPayKey): Promise<FlashPaySaved | null> {
 export async function saveFlashTechPayRow(key: FlashPayKey, fields: FlashPayFields, updatedByName: string | null): Promise<FlashPaySaved> {
   const patch = { ...toDb(fields), updated_by_name: updatedByName };
   const update = async (id: string) => {
-    const { data, error } = await supabase.from("flash_tech_pay").update(patch).eq("id", id).select(COLUMNS).maybeSingle();
+    const { data, error } = await supabase.from("flash_tech_pay").update(patch).eq("id", id).select(cols()).maybeSingle();
     if (error) throw new Error(friendly(error.message));
     if (!data) throw new Error("Not allowed to change Flash Pay (Accounting, Admin or Super Admin only).");
     return mapRow(data);
@@ -147,7 +169,7 @@ export async function saveFlashTechPayRow(key: FlashPayKey, fields: FlashPayFiel
       period_end: key.periodEnd,
       ...patch,
     })
-    .select(COLUMNS)
+    .select(cols())
     .single();
   if (error) {
     // Someone else added the same person + week a moment ago — update theirs.

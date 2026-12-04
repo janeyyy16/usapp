@@ -10,6 +10,7 @@ import {
   flashPayrollKind,
   flashSpanKey,
   flashTicketBonus,
+  flashTripCar,
   mergeFlashSheetRows,
   parseAmountCell,
   parseFlashBonusSheet,
@@ -328,5 +329,57 @@ describe("buildFlashPayGroups", () => {
     });
     expect(g.map((x) => x.week)).toEqual([1, null, 2]);
     expect(g[1].rows[0]).toMatchObject({ name: "Justin alvarez", mileage: 157.5, allowance: 415, days: 10, bonus: null });
+  });
+});
+
+describe("flashTripCar — rental or not, from the trip's fields", () => {
+  it("Rental Car naming a company, dates, a rate or a Car Rental expense = rental", () => {
+    expect(flashTripCar({ rentalCar: "Enterprise" })).toMatchObject({ kind: "rental", company: "Enterprise" });
+    expect(flashTripCar({ rentalCar: "Enterprise/ PENDING", carRentalNeeded: true })).toMatchObject({ kind: "rental", company: "Enterprise/ PENDING" });
+    expect(flashTripCar({ rentalCar: "N/A", rentalRate: 542.28 })).toMatchObject({ kind: "rental", company: null, rate: 542.28 });
+    expect(flashTripCar({ rentalStartDate: "2026-11-08", rentalEndDate: "2026-11-21" })).toMatchObject({ kind: "rental", start: "2026-11-08", end: "2026-11-21" });
+    expect(flashTripCar({ rentalExpense: 186.62 })).toMatchObject({ kind: "rental", expense: 186.62 });
+  });
+  it("company car / vehicle", () => {
+    expect(flashTripCar({ rentalCar: "COMPANY VEHICLE" }).kind).toBe("company");
+    expect(flashTripCar({ rentalCar: "COMPANY CAR", carRentalNeeded: true }).kind).toBe("company");
+  });
+  it("needed but nothing booked; N/A, blank, $0 = own car", () => {
+    expect(flashTripCar({ carRentalNeeded: true, rentalCar: "N/A", rentalRate: 0, rentalExpense: 0 }).kind).toBe("needed");
+    expect(flashTripCar({ rentalCar: "N/A" }).kind).toBe("own");
+    expect(flashTripCar({ rentalCar: "NA", rentalExpense: 0 }).kind).toBe("own");
+    expect(flashTripCar({}).kind).toBe("own");
+  });
+});
+
+describe("buildFlashPayGroups — car per week", () => {
+  const rates = { with: 0.2, without: 0.5 };
+  const trips = [
+    { id: "a", profileId: "matt", name: "Matt Simmons", origin: "Columbus", destination: "New Orleans", start: "2026-11-07", end: "2026-11-14", car: flashTripCar({}) },
+    { id: "b", profileId: "matt", name: "Matt Simmons", origin: "New Orleans", destination: "Mobile", start: "2026-11-14", end: "2026-11-21", car: flashTripCar({ rentalCar: "Enterprise" }) },
+    { id: "c", profileId: "jeff", name: "Jeff Hale", origin: "Mobile", destination: "Norfolk", start: "2026-11-08", end: "2026-11-21", car: flashTripCar({ rentalCar: "COMPANY CAR" }) },
+  ];
+  const saved = [{ id: "s", profileId: "dan", technicianName: "Dan Ruiz", periodStart: "2026-11-08", periodEnd: "2026-11-14", area: "NO", miles: 10, mileageRate: null, tickets: null, days: null, allowance: null, notes: null }];
+  const g = buildFlashPayGroups({ periodStart: "2026-11-08", periodEnd: "2026-11-21", trips, saved, payroll: new Map(), carIq: () => null, rates });
+  const car = (w: number, name: string) => g[w].rows.find((r) => r.name === name)!.car;
+  it("the most rental-like trip that week decides; every trip is listed", () => {
+    expect(car(0, "Matt Simmons").kind).toBe("rental"); // own-car trip + rental trip starting 11/14
+    expect(car(0, "Matt Simmons").trips.map((x) => x.trip.id)).toEqual(["a", "b"]);
+    expect(car(1, "Matt Simmons").kind).toBe("rental");
+    expect(car(0, "Jeff Hale").kind).toBe("company");
+  });
+  it("no trip that week → unknown", () => {
+    expect(car(0, "Dan Ruiz")).toEqual({ kind: null, tripKind: null, picked: false, trips: [] });
+  });
+  it("a Car pick saved on the row wins; the trip's stays alongside", () => {
+    const picked = [
+      { ...saved[0], profileId: "matt", technicianName: "Matt Simmons", car: "own" as const },
+      { ...saved[0], id: "s2", car: "rental" as const },
+    ];
+    const g2 = buildFlashPayGroups({ periodStart: "2026-11-08", periodEnd: "2026-11-21", trips, saved: picked, payroll: new Map(), carIq: () => null, rates });
+    const row = (name: string) => g2[0].rows.find((r) => r.name === name)!.car;
+    expect(row("Matt Simmons")).toMatchObject({ kind: "own", tripKind: "rental", picked: true });
+    expect(row("Dan Ruiz")).toMatchObject({ kind: "rental", tripKind: null, picked: true });
+    expect(g2[1].rows.find((r) => r.name === "Matt Simmons")!.car).toMatchObject({ kind: "rental", picked: false });
   });
 });

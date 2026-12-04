@@ -29,6 +29,7 @@ import {
   FLASH_BONUS_TIERS,
   FLASH_BONUS_TIERS_FROM,
   flashPersonKey,
+  flashTripCar,
   mergeFlashSheetRows,
   parseFlashPaySheet,
   payrollMatch,
@@ -38,6 +39,9 @@ import {
   type FlashPaySaved,
   type FlashPayTrip,
   type FlashPayrollLine,
+  type FlashCarKind,
+  type FlashRowCar,
+  type FlashTripCar,
   type FlashSheetParse,
 } from "@/lib/flashTechPay";
 import {
@@ -63,6 +67,21 @@ const money = (n: number) => n.toLocaleString("en-US", { style: "currency", curr
 const day = (iso: string) => new Date(`${iso}T00:00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric" });
 const span = (a: string, b: string) => `${day(a)} – ${day(b)}`;
 const rateText = (r: number) => `$${r.toFixed(2)}`;
+/** One trip's car, in words (the Car column's hover text and the Excel). */
+const carText = (c: FlashTripCar) =>
+  c.kind === "rental"
+    ? ["Rental", c.company, c.start ? `${day(c.start)} – ${c.end ? day(c.end) : "?"}` : null, c.rate != null ? money(c.rate) : c.expense != null ? `${money(c.expense)} expense` : null]
+        .filter(Boolean)
+        .join(" · ")
+    : c.kind === "needed"
+      ? "Rental needed — none booked on the trip yet"
+      : c.kind === "company"
+        ? "Company car"
+        : "Own car (no rental on the trip)";
+const CAR_LABEL = { rental: "Rental", needed: "Rental needed", company: "Company car", own: "Own car" } as const;
+type CarFilter = "all" | "rental" | "no-rental";
+const usesRental = (c: FlashRowCar) => c.kind === "rental" || c.kind === "needed";
+const noRental = (c: FlashRowCar) => c.kind === "own" || c.kind === "company";
 /** Miles of history loaded before the period, so miles can carry into it. */
 const LOOKBACK_DAYS = 84;
 
@@ -86,6 +105,7 @@ export function FlashTechPayTab({ trips, users, canEdit, displayName }: Props) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [breakdown, setBreakdown] = useState<{ row: FlashPayRow; label: string } | null>(null);
+  const [carFilter, setCarFilter] = useState<CarFilter>("all");
 
   useEffect(() => {
     getCompanyCarIqHistory().then(setCarIqHistory).catch(() => {});
@@ -120,7 +140,24 @@ export function FlashTechPayTab({ trips, users, canEdit, displayName }: Props) {
     () =>
       trips
         .filter((t) => t.tripType === "Flashtech" && t.status !== "Cancelled")
-        .map((t) => ({ id: t.id, profileId: t.technicianProfileId, name: t.technicianName, origin: t.originLocation, destination: t.destinationLocation, start: t.startDate, end: t.endDate })),
+        .map((t) => ({
+          id: t.id,
+          profileId: t.technicianProfileId,
+          name: t.technicianName,
+          origin: t.originLocation,
+          destination: t.destinationLocation,
+          start: t.startDate,
+          end: t.endDate,
+          car: flashTripCar({
+            carRentalNeeded: t.carRentalNeeded,
+            rentalCar: t.rentalCar,
+            rentalStartDate: t.rentalStartDate,
+            rentalEndDate: t.rentalEndDate,
+            rentalRate: t.rentalRate,
+            // The trip's transportation line is its Car Rental expense (unless recategorized, e.g. Travel).
+            rentalExpense: t.transportationExpense && /rental/i.test(t.transportationExpense.category ?? "") ? t.transportationExpense.amount : null,
+          }),
+        })),
     [trips],
   );
   const carIqByProfile = useMemo(() => {
@@ -140,6 +177,15 @@ export function FlashTechPayTab({ trips, users, canEdit, displayName }: Props) {
         rates,
       }),
     [period, flashTrips, saved, payrollLines, carIqByProfile, rates],
+  );
+  const carCounts = useMemo(() => {
+    const all = groups.flatMap((g) => g.rows);
+    return { rental: all.filter((r) => usesRental(r.car)).length, noRental: all.filter((r) => noRental(r.car)).length };
+  }, [groups]);
+  /** The weeks with only the rows the Car filter keeps. */
+  const shownGroups = useMemo(
+    () => (carFilter === "all" ? groups : groups.map((g) => ({ ...g, rows: g.rows.filter((r) => (carFilter === "rental" ? usesRental(r.car) : noRental(r.car))) }))),
+    [groups, carFilter],
   );
   const technicians = useMemo(
     () =>
@@ -203,14 +249,23 @@ export function FlashTechPayTab({ trips, users, canEdit, displayName }: Props) {
   const exportExcel = async () => {
     const XLSX = await import("xlsx");
     const wb = XLSX.utils.book_new();
-    const rows = groups.flatMap((g) => g.rows.map((r) => ({ g, r })));
+    const rows = shownGroups.flatMap((g) => g.rows.map((r) => ({ g, r })));
     const status = (s: ReturnType<typeof payrollMatch>, amts: number[]) =>
       !payrollRead ? "" : s === "match" ? "Yes" : s === "missing" ? "Not on payroll" : s === "differs" ? `${money(round2(amts.reduce((a, b) => a + b, 0)))} on payroll` : "";
+    const carCell = (c: FlashRowCar) =>
+      c.kind == null
+        ? ""
+        : c.picked
+          ? `${CAR_LABEL[c.kind]} (set on Flash Pay)`
+          : c.trips.length > 1 && new Set(c.trips.map((x) => x.car.kind)).size > 1
+            ? c.trips.map((x) => `${day(x.trip.start)}–${day(x.trip.end)}: ${carText(x.car)}`).join("; ")
+            : carText(c.trips[0].car);
     const mileage = [
-      ["Period", "Technician", "Area", "Miles", "Rate / Mile", "Mileage Amount", "Days", "Tickets", "Other Amount", "On payroll"],
+      ["Period", "Technician", "Car", "Area", "Miles", "Rate / Mile", "Mileage Amount", "Days", "Tickets", "Other Amount", "On payroll"],
       ...rows.map(({ g, r }) => [
         span(g.start, g.end),
         r.name,
+        carCell(r.car),
         r.area ?? "",
         r.miles ?? "",
         r.rate ?? "",
@@ -232,7 +287,7 @@ export function FlashTechPayTab({ trips, users, canEdit, displayName }: Props) {
     XLSX.writeFile(wb, `flash-tech-pay_${period.start}_to_${period.end}.xlsx`);
   };
 
-  const periodTotals = groups.reduce(
+  const periodTotals = shownGroups.reduce(
     (t, g) => {
       for (const r of g.rows) {
         t.mileage += r.mileage ?? 0;
@@ -270,6 +325,21 @@ export function FlashTechPayTab({ trips, users, canEdit, displayName }: Props) {
         <div className="text-sm text-slate-300 ml-1">
           Mileage <span className="font-semibold text-white tabular-nums">{money(round2(periodTotals.mileage))}</span> · Bonus{" "}
           <span className="font-semibold text-white tabular-nums">{money(round2(periodTotals.bonus))}</span>
+          {carFilter !== "all" && <span className="text-slate-500"> ({carFilter === "rental" ? "rental only" : "no rental only"})</span>}
+        </div>
+        <div className="inline-flex overflow-hidden rounded-md border border-white/10 text-xs" role="group" aria-label="Car rental">
+          {(["all", "rental", "no-rental"] as const).map((f) => (
+            <button
+              key={f}
+              type="button"
+              aria-pressed={carFilter === f}
+              onClick={() => setCarFilter(f)}
+              title={f === "rental" ? "Technicians on a rental car that week (or a trip that needs one)" : f === "no-rental" ? "Own car or company car" : undefined}
+              className={`px-2.5 py-1.5 ${carFilter === f ? "bg-blue-500/25 text-white" : "text-slate-400 hover:text-white"}`}
+            >
+              {f === "all" ? "All" : f === "rental" ? `Rental (${carCounts.rental})` : `No rental (${carCounts.noRental})`}
+            </button>
+          ))}
         </div>
         <div className="ml-auto flex gap-2">
           {canEdit && (
@@ -298,6 +368,10 @@ export function FlashTechPayTab({ trips, users, canEdit, displayName }: Props) {
               .join(", ")}
             , under 4 nothing{FLASH_BONUS_TIERS_FROM <= FLASH_BONUS_STARTED ? "" : ` (weeks from ${day(FLASH_BONUS_TIERS_FROM)})`}. No bonus before the week of {day(FLASH_BONUS_STARTED)}.
           </p>
+          <p>
+            <span className="text-slate-200">Car:</span> from the Flash Tech trip — Rental when it has a rental company (not N/A), rental dates, a rate or a Car Rental expense;
+            Rental needed when the trip asks for one but nothing is booked; Company car; otherwise Own car. Hover for the details; pick from the dropdown to change it for that week (the first choice goes back to the trip's).
+          </p>
           <p>Gray values are filled in (trip, Car IQ, payroll's "Week N Minor", an earlier week); type over any of them. This page doesn't add anything to payroll.</p>
         </div>
       </div>
@@ -316,10 +390,12 @@ export function FlashTechPayTab({ trips, users, canEdit, displayName }: Props) {
           <Loader2 className="h-4 w-4 inline animate-spin mr-2" /> Loading…
         </div>
       ) : (
-        groups.map((g) => (
+        shownGroups.map((g, i) => (
           <WeekTable
             key={`${g.start}|${g.end}`}
             group={g}
+            listed={new Set(groups[i].rows.map((r) => r.profileId).filter((x): x is string => !!x))}
+            hidden={groups[i].rows.length - g.rows.length}
             canEdit={canEdit && !migrationMissing}
             busyKey={busyKey}
             payrollRead={payrollRead}
@@ -367,8 +443,56 @@ function PayrollCell({ amount, onPayroll, payrollRead }: { amount: number | null
   return <span className="text-slate-600">—</span>;
 }
 
+type CarPick = "rental" | "company" | "own";
+const CAR_TONE: Record<FlashCarKind, { badge: string; text: string }> = {
+  rental: { badge: "border-cyan-400/40 bg-cyan-500/15 text-cyan-200", text: "text-cyan-200" },
+  needed: { badge: "border-amber-400/40 bg-amber-500/15 text-amber-200", text: "text-amber-200" },
+  company: { badge: "border-violet-400/40 bg-violet-500/15 text-violet-200", text: "text-violet-200" },
+  own: { badge: "border-white/10 bg-white/5 text-slate-300", text: "text-slate-300" },
+};
+
+/** The Car column: a dropdown for Accounting (blank = what the trip says), a badge otherwise. */
+function CarCell({ car, canEdit, onPick }: { car: FlashRowCar; canEdit: boolean; onPick: (v: CarPick | null) => void }) {
+  const tripLines = car.trips.map((x) => `${day(x.trip.start)} – ${day(x.trip.end)} · ${x.trip.destination}: ${carText(x.car)}`);
+  const title = [car.picked && car.kind ? `Set here: ${CAR_LABEL[car.kind]}` : null, ...(tripLines.length ? tripLines : ["No Flash Tech trip this week"])].filter(Boolean).join("\n");
+  const mixed = new Set(car.trips.map((x) => x.car.kind)).size > 1;
+  const main = car.trips.find((x) => x.car.kind === car.tripKind)?.car ?? null;
+  // Under the value: the trip's rental company / dates, or — when picked here — what the trip says.
+  const sub = car.picked
+    ? `trip says ${car.tripKind ? CAR_LABEL[car.tripKind] : "nothing (no trip)"}`
+    : [car.kind === "rental" && main ? main.company ?? (main.start ? `${day(main.start)} – ${main.end ? day(main.end) : "?"}` : null) : null, mixed ? "part of the week" : null].filter(Boolean).join(" · ");
+
+  if (canEdit) {
+    return (
+      <div title={title} className="whitespace-nowrap">
+        <select
+          className={`ui-select text-xs py-1 w-auto ${car.kind ? CAR_TONE[car.kind].text : "text-slate-500"} ${car.picked ? "font-semibold" : ""}`}
+          value={car.picked && car.kind ? car.kind : "auto"}
+          onChange={(e) => onPick(e.target.value === "auto" ? null : (e.target.value as CarPick))}
+          aria-label="Car"
+        >
+          <option value="auto">{car.tripKind ? `${CAR_LABEL[car.tripKind]} (from trip)` : "— (no trip)"}</option>
+          <option value="rental">Rental</option>
+          <option value="own">Own car</option>
+          <option value="company">Company car</option>
+        </select>
+        {sub && <div className="text-[11px] text-slate-500">{sub}</div>}
+      </div>
+    );
+  }
+  if (car.kind == null) return <span className="text-slate-600" title={title}>—</span>;
+  return (
+    <div title={title} className="whitespace-nowrap">
+      <span className={`inline-block rounded border px-1.5 py-0.5 text-[11px] font-semibold ${CAR_TONE[car.kind].badge}`}>{CAR_LABEL[car.kind]}</span>
+      {sub && <div className="text-[11px] text-slate-500">{sub}</div>}
+    </div>
+  );
+}
+
 function WeekTable({
   group,
+  listed,
+  hidden,
   canEdit,
   busyKey,
   payrollRead,
@@ -380,6 +504,10 @@ function WeekTable({
   onBreakdown,
 }: {
   group: FlashPayGroup;
+  /** Everyone on the week (before the Car filter), so they aren't offered under + Add technician. */
+  listed: Set<string>;
+  /** Rows the Car filter hides this week. */
+  hidden: number;
   canEdit: boolean;
   busyKey: string | null;
   payrollRead: boolean;
@@ -392,7 +520,6 @@ function WeekTable({
 }) {
   const weekLabel = `${group.week ? `Week ${group.week} · ` : ""}${span(group.start, group.end)}`;
   const showOld = group.rows.some((r) => r.allowance != null || r.days != null);
-  const listed = new Set(group.rows.map((r) => r.profileId).filter(Boolean));
   const totals = group.rows.reduce((t, r) => ({ mileage: t.mileage + (r.mileage ?? 0), bonus: t.bonus + (r.bonus?.amount ?? 0), allowance: t.allowance + (r.allowance ?? 0) }), { mileage: 0, bonus: 0, allowance: 0 });
   const num = (v: string) => (v.trim() === "" ? null : Number(v.replace(/[$,\s]/g, "")));
   const auto = (on: boolean) => (on ? "text-slate-500" : "text-white");
@@ -407,6 +534,7 @@ function WeekTable({
         <span className="text-xs text-slate-400">
           {group.rows.length} technician{group.rows.length === 1 ? "" : "s"} · Mileage {money(round2(totals.mileage))} · Bonus {money(round2(totals.bonus))}
           {showOld ? ` · Old allowance ${money(round2(totals.allowance))}` : ""}
+          {hidden > 0 ? ` · ${hidden} hidden by the Car filter` : ""}
         </span>
         {canEdit && (
           <select className="ui-select w-auto text-xs py-1 ml-auto" value="" onChange={(e) => e.target.value && onAdd(group, e.target.value)} aria-label="Add a technician to this week">
@@ -422,13 +550,14 @@ function WeekTable({
         )}
       </div>
       {group.rows.length === 0 ? (
-        <div className="px-4 py-6 text-sm text-slate-500">Nobody on a Flash Tech trip this week.</div>
+        <div className="px-4 py-6 text-sm text-slate-500">{hidden > 0 ? "Nobody this week matches the Car filter." : "Nobody on a Flash Tech trip this week."}</div>
       ) : (
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead className="bg-white/[0.03] text-[11px] uppercase tracking-wide text-slate-400">
               <tr>
                 <th className="text-left font-medium px-3 py-2">Technician</th>
+                <th className="text-left font-medium px-2 py-2" title="Rental car or not, from their Flash Tech trip this week">Car</th>
                 <th className="text-left font-medium px-2 py-2">Area</th>
                 <th className="text-right font-medium px-2 py-2">Miles</th>
                 <th className="text-left font-medium px-2 py-2">Rate</th>
@@ -455,6 +584,9 @@ function WeekTable({
                       <div className="text-[11px] text-slate-500">
                         {r.trip ? `Flash trip ${day(r.trip.start)} – ${day(r.trip.end)}` : r.profileId ? "Added by hand" : "Sheet name — no account"}
                       </div>
+                    </td>
+                    <td className="px-2 py-1.5">
+                      <CarCell car={r.car} canEdit={canEdit} onPick={(v) => void onSave(r, { car: v })} />
                     </td>
                     <td className="px-2 py-1.5">
                       {canEdit ? (
