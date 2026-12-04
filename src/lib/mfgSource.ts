@@ -104,3 +104,27 @@ export function mapSource(
 
   return MFG_ID_SOURCE[code] || code || "";
 }
+
+/**
+ * A stored tickets.ticket_source as the app shows it (Work Order Source).
+ *
+ * Re-resolves rows synced before a code was mapped (raw "I990" etc.) and
+ * applies the ticket-number-prefix override, so an Electrolux ticket SP
+ * stored as "ASSURANT SOLUTIONS" reads as ELECTROLUX. Skipped when the
+ * source was edited by hand (source_edited_by_user) — that always wins.
+ */
+export function resolveTicketSource(
+  raw: string,
+  ticketNo?: string | null,
+  sourceEditedByUser?: boolean,
+): string {
+  const v = String(raw || "").trim();
+  if (sourceEditedByUser) return v;
+  const byTicket = mapSourceFromTicketNumber(ticketNo);
+  if (byTicket) return byTicket;
+  if (!v) return "";
+  if (/^[A-Z]\d{2,4}$/.test(v.toUpperCase())) {
+    return mapSource(v, null, ticketNo) || v;
+  }
+  return v;
+}

@@ -51,6 +51,7 @@ const NeedClaimList = lazy(() => import("@/components/NeedClaimList").then((m) =
 const ClaimList = lazy(() => import("@/components/ClaimList").then((m) => ({ default: m.ClaimList })));
 const DistributorPartsClaimsPage = lazy(() => import("@/components/DistributorPartsClaimsPage").then((m) => ({ default: m.DistributorPartsClaimsPage })));
 const OowMonthlyReportPage = lazy(() => import("@/components/OowMonthlyReportPage").then((m) => ({ default: m.OowMonthlyReportPage })));
+const WarrantyBranchesPage = lazy(() => import("@/components/WarrantyBranchesPage").then((m) => ({ default: m.WarrantyBranchesPage })));
 const AuthorizationStatus = lazy(() => import("@/components/AuthorizationStatus").then((m) => ({ default: m.AuthorizationStatus })));
 const ClaimCalendarMonthly = lazy(() => import("@/components/ClaimCalendarMonthly").then((m) => ({ default: m.ClaimCalendarMonthly })));
 const ClaimCalendarWeekly = lazy(() => import("@/components/ClaimCalendarWeekly").then((m) => ({ default: m.ClaimCalendarWeekly })));
@@ -753,6 +754,8 @@ function SubModule() {
         ? <PartsOrderDashboard mod={mod} sub={sub} />
         : (sub as any).custom === "claims-dashboard"
         ? <ClaimsDashboard mod={mod} sub={sub} />
+        : (sub as any).custom === "warranty-branches"
+        ? <WarrantyBranchesPage mod={mod} sub={sub} />
         : (sub as any).custom === "operations-dashboard"
         ? <OperationsDashboard mod={mod} sub={sub} />
         : sub.custom === "reserved-part-list-custom"
