@@ -33,6 +33,7 @@ import { FloatingHorizontalScrollbar } from "@/components/FloatingHorizontalScro
 import { branchDonutHex } from "@/lib/branchDisplay";
 import { LOCATIONS } from "@/lib/locations";
 import { localISODate, todayISO } from "@/lib/localDate";
+import { branchMatchKey, uniqueBranches } from "@/lib/branchName";
 
 // CheckboxDropdown — a select-styled button that opens a portal-positioned
 // checkbox list below it. The whole button is the trigger (unlike a plain
@@ -133,6 +134,15 @@ const PENDING_STATUSES = new Set(["Need PO", "PO Made"]);
 const READY_STATUSES = new Set(["Part Ready", "Tech Pickup"]);
 const DONE_STATUSES = new Set(["Used", "Claimed"]);
 
+/**
+ * The day a line was ordered: its PO Date, or the day it was entered when it
+ * has no PO Date yet (Need PO). Most lines were entered days or weeks after
+ * the order (backfills, weekly syncs), so the entry date put their spend on
+ * the wrong day — every date on this page (Date From/To, Daily PO Balances,
+ * PO Date, Generate Report) uses this.
+ */
+const poDayOf = (r: PartInventoryRow): string => (r.poDate || r.createdAt || "").slice(0, 10);
+
 // Fixed light tooltip — CSS-variable-based tooltips don't reliably resolve
 // against the dark theme, same reasoning as PartsDashboard.tsx.
 const HIGH_CONTRAST_TOOLTIP_STYLE = {
@@ -162,7 +172,7 @@ const WTY_SERIES_COLORS =["#60a5fa", "#fbbf24", "#c084fc", "#2dd4bf", "#fb7185",
 const WTY_OTHER_COLOR = "#64748b";
 
 const BRANCH_DETAIL_COLUMNS:{ label: string; value: (r: PartInventoryRow) => string }[] = [
-  { label: "PO Date", value: (r) => r.createdAt.slice(0, 10) },
+  { label: "PO Date", value: (r) => poDayOf(r) },
   { label: "Vendor", value: (r) => r.partDist || "—" },
   { label: "Location", value: (r) => r.location || "—" },
   { label: "PO #", value: (r) => r.poNo || "—" },
@@ -269,9 +279,15 @@ export function PartsOrderDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
           getCompanyUsers(),
         ]);
         if (cancelled) return;
-        setRows(partsRows);
-        setTruckStock(truck);
-        setStaff(users.filter((p) => p.is_active && isPartsOrderProfileFilter(p)));
+        // One spelling per branch ("Jackson,TN" and "Jackson, TN" were two rows / two filter choices).
+        const labelByKey = new Map<string, string>();
+        for (const b of uniqueBranches([...partsRows.map((r) => r.location), ...truck.map((t) => t.branch), ...users.map((u) => u.assigned_branch)])) {
+          labelByKey.set(branchMatchKey(b), b);
+        }
+        const canon = (b: string) => (b ? labelByKey.get(branchMatchKey(b)) ?? b : b);
+        setRows(partsRows.map((r) => ({ ...r, location: canon(r.location) })));
+        setTruckStock(truck.map((t) => ({ ...t, branch: canon(t.branch) })));
+        setStaff(users.filter((p) => p.is_active && isPartsOrderProfileFilter(p)).map((p) => ({ ...p, assigned_branch: p.assigned_branch ? canon(p.assigned_branch) : p.assigned_branch })));
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load Parts Order Dashboard.");
       } finally {
@@ -291,8 +307,9 @@ export function PartsOrderDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
 
   const scopedRows = useMemo(() => {
     return rows.filter((r) => {
-      if (scopeFrom && r.createdAt < scopeFrom) return false;
-      if (scopeTo && r.createdAt > `${scopeTo}T23:59:59`) return false;
+      const day = poDayOf(r);
+      if (scopeFrom && day < scopeFrom) return false;
+      if (scopeTo && day > scopeTo) return false;
       if (branchFilter.size > 0 && !branchFilter.has(r.location)) return false;
       return true;
     });
@@ -351,11 +368,11 @@ export function PartsOrderDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
     return scopedRows
       .filter((r) => {
         if (!branchDetailFilter.has(r.location || "Unspecified")) return false;
-        if (branchDetailFrom && r.createdAt < branchDetailFrom) return false;
-        if (branchDetailTo && r.createdAt > `${branchDetailTo}T23:59:59`) return false;
+        if (branchDetailFrom && poDayOf(r) < branchDetailFrom) return false;
+        if (branchDetailTo && poDayOf(r) > branchDetailTo) return false;
         return true;
       })
-      .sort((a, b) => (a.location || "").localeCompare(b.location || "") || a.createdAt.localeCompare(b.createdAt));
+      .sort((a, b) => (a.location || "").localeCompare(b.location || "") || poDayOf(a).localeCompare(poDayOf(b)));
   }, [scopedRows, branchDetailFilter, branchDetailFrom, branchDetailTo]);
 
   // Per-column funnel filters on the Branch Detail table; each getter returns
@@ -426,7 +443,7 @@ export function PartsOrderDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
     }
     const set = new Set<string>();
     for (const r of scopedRows) {
-      const day = r.createdAt.slice(0, 10);
+      const day = poDayOf(r);
       if (day) set.add(day);
     }
     return Array.from(set).sort().slice(-14);
@@ -436,7 +453,7 @@ export function PartsOrderDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
     const dateSet = new Set(dailyByBranchDates);
     const branchDayMap = new Map<string, Map<string, number>>();
     for (const r of scopedRows) {
-      const day = r.createdAt.slice(0, 10);
+      const day = poDayOf(r);
       if (!dateSet.has(day)) continue;
       const branch = r.location || "Unspecified";
       const bmap = branchDayMap.get(branch) ?? new Map<string, number>();
@@ -538,6 +555,7 @@ export function PartsOrderDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
   const truckStockByBranch = useMemo(() => {
     const map = new Map<string, number>();
     for (const t of scopedTruckStock) {
+      if (t.status !== "in_stock") continue;
       const key = t.branch || "Unspecified";
       map.set(key, (map.get(key) ?? 0) + t.quantity);
     }
@@ -547,6 +565,7 @@ export function PartsOrderDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
   const stockByPartNo = useMemo(() => {
     const map = new Map<string, number>();
     for (const t of scopedTruckStock) {
+      if (t.status !== "in_stock") continue;
       const key = t.partNo.trim().toUpperCase();
       if (!key) continue;
       map.set(key, (map.get(key) ?? 0) + t.quantity);
@@ -601,12 +620,12 @@ export function PartsOrderDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
       setGeneratingReport(true);
       setReportError(null);
 
-      const inPeriod = (iso: string) => {
-        if (reportFrom && iso < reportFrom) return false;
-        if (reportTo && iso > `${reportTo}T23:59:59`) return false;
+      const inPeriod = (day: string) => {
+        if (reportFrom && day < reportFrom) return false;
+        if (reportTo && day > reportTo) return false;
         return true;
       };
-      const periodRows = rows.filter((r) => inPeriod(r.createdAt) && (branchFilter.size === 0 || branchFilter.has(r.location)));
+      const periodRows = rows.filter((r) => inPeriod(poDayOf(r)) && (branchFilter.size === 0 || branchFilter.has(r.location)));
 
       const totalSpend = periodRows.reduce((s, r) => s + r.partPrice * r.quantity, 0);
       const pendingPO = periodRows.filter((r) => PENDING_STATUSES.has(r.status)).length;
@@ -630,10 +649,10 @@ export function PartsOrderDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
         }
       }
 
-      const branchDayDates = Array.from(new Set(periodRows.map((r) => r.createdAt.slice(0, 10)).filter(Boolean))).sort();
+      const branchDayDates = Array.from(new Set(periodRows.map((r) => poDayOf(r)).filter(Boolean))).sort();
       const branchDayMap = new Map<string, Map<string, number>>();
       for (const r of periodRows) {
-        const day = r.createdAt.slice(0, 10);
+        const day = poDayOf(r);
         if (!day) continue;
         const branch = r.location || "Unspecified";
         const bmap = branchDayMap.get(branch) ?? new Map<string, number>();
@@ -776,7 +795,7 @@ export function PartsOrderDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
               <span>📄</span>Generate Report
             </button>
           </div>
-          <p className="mt-2 text-[10px] text-muted-foreground">Applies to every KPI, chart, and table below.</p>
+          <p className="mt-2 text-[10px] text-muted-foreground">Applies to every KPI, chart, and table below. Dates are each line's PO Date (the day it was entered, if it has no PO Date yet).</p>
         </div>
 
         {showGenerateReport && (
@@ -906,7 +925,7 @@ export function PartsOrderDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
                     "Branch Detail",
                     [
                       ["PO Date", "Vendor", "Location", "PO #", "Part#", "Description", "Qty", "Unit Price", "Total Amount", "Warranty Company"],
-                      ...visibleBranchDetailRows.map((r) => [r.createdAt.slice(0, 10), r.partDist, r.location, r.poNo, r.partNo, r.partDesc, r.quantity, r.partPrice.toFixed(2), (r.partPrice * r.quantity).toFixed(2), r.claimCompany]),
+                      ...visibleBranchDetailRows.map((r) => [poDayOf(r), r.partDist, r.location, r.poNo, r.partNo, r.partDesc, r.quantity, r.partPrice.toFixed(2), (r.partPrice * r.quantity).toFixed(2), r.claimCompany]),
                     ]
                   )
                 : downloadSheetXlsx(
@@ -969,7 +988,7 @@ export function PartsOrderDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
                   <tr><td colSpan={10} className="px-4 py-8 text-center text-muted-foreground">{branchDetailRows.length === 0 ? "No records for the selected branch(es)." : "No records match these column filters."}</td></tr>
                 ) : visibleBranchDetailRows.map((r, i) => (
                   <tr key={r.id} className={`border-b border-white/5 hover:bg-white/5 ${i % 2 !== 0 ? "bg-white/[0.02]" : ""}`}>
-                    <td className="px-4 py-2 text-xs text-muted-foreground whitespace-nowrap">{r.createdAt.slice(0, 10)}</td>
+                    <td className="px-4 py-2 text-xs text-muted-foreground whitespace-nowrap">{poDayOf(r)}</td>
                     <td className="px-4 py-2 text-xs">{r.partDist || "—"}</td>
                     <td className="px-4 py-2 text-xs">{r.location || "—"}</td>
                     <td className="px-4 py-2 font-mono text-xs">{r.poNo || "—"}</td>
@@ -1198,7 +1217,7 @@ export function PartsOrderDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
             </table>
           </div>
           <p className="px-4 py-2 text-[10px] text-muted-foreground border-t border-white/10">
-            Columns follow the dashboard-wide Date Range above when set, otherwise the trailing 14 days with activity.
+            Each line counts on its PO Date (the day it was entered, if it has no PO Date yet). Columns follow the dashboard-wide Date Range above when set, otherwise the trailing 14 days with activity.
           </p>
         </div>
         </>
