@@ -1000,6 +1000,8 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
     if (routeSearch.tab === "payrollDisputes") setActiveTab("payrollDisputes");
     else if (routeSearch.tab === "ticketTimeDisputes") setActiveTab("ticketTimeDisputes");
     else if (routeSearch.tab === "payroll") setActiveTab("payroll");
+    // Flash Pay's Car / Rate link here (FlashTechPayTab.tsx) — that's where they're set.
+    else if (routeSearch.tab === "carIq") setActiveTab("carIq");
   }, [routeSearch.tab]);
 
   // Payroll Disputes tab — employee_requests rows with request_type

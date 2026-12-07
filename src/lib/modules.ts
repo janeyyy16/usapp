@@ -2292,6 +2292,17 @@ const bizOpsMod: ModuleDef = {
       count: 0,
       seed: () => ({}),
     },
+    // Branches per warranty company, found from the open tickets
+    // (WarrantyBranchesPage, src/lib/warrantyBranches.ts). No migration.
+    {
+      slug: "warranty-branches",
+      title: "Warranty Company Branches",
+      description: "Pick Square Trade, Assurant, GE… to see which branches handle its tickets, with addresses and the tickets open at each — found from the tickets automatically.",
+      custom: "warranty-branches" as any,
+      fields: [],
+      count: 0,
+      seed: () => ({}),
+    },
     {
       slug: "report-operations-daily",
       title: "Operations Daily Report",

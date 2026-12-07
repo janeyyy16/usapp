@@ -10,6 +10,7 @@ import {
   flashPayrollKind,
   flashSpanKey,
   flashTicketBonus,
+  flashTripCar,
   mergeFlashSheetRows,
   parseAmountCell,
   parseFlashBonusSheet,
@@ -227,7 +228,7 @@ describe("payroll lines", () => {
 });
 
 describe("buildFlashPayGroups", () => {
-  const rates = { with: 0.2, without: 0.5 };
+  const ratesOn = () => ({ with: 0.2, without: 0.5 });
   const carIq = (id: string) => (id === "mikkel" ? false : true);
   const trips = [
     { id: "t1", profileId: "jordan", name: "Jordan Koetsier", origin: "Asheville", destination: "Norfolk", start: "2026-11-04", end: "2026-11-25" },
@@ -242,7 +243,7 @@ describe("buildFlashPayGroups", () => {
     { id: "s2", profileId: "mikkel", technicianName: "Mikkel Brown", periodStart: "2026-11-01", periodEnd: "2026-11-07", area: "NO", miles: 164.9, mileageRate: 0.5, tickets: null, days: null, allowance: null, notes: null },
   ];
   const payroll = bucketFlashPayroll([line("jordan", "Week 1 Minor", 26, 30), line("jordan", "Week 1 Flash Tech Ticket Bonus", 26, 10), line("mikkel", "Week 1 Minor", 22, 30)]);
-  const groups = buildFlashPayGroups({ periodStart: "2026-11-08", periodEnd: "2026-11-21", trips, saved, payroll, carIq, rates });
+  const groups = buildFlashPayGroups({ periodStart: "2026-11-08", periodEnd: "2026-11-21", trips, saved, payroll, carIq, ratesOn });
 
   it("two weeks, everyone on a trip listed", () => {
     expect(groups.map((g) => [g.start, g.end, g.week])).toEqual([
@@ -260,7 +261,7 @@ describe("buildFlashPayGroups", () => {
   });
   it("rate from Car IQ, tickets from payroll's Minor line, bonus on the new tiers", () => {
     const j1 = groups[0].rows.find((r) => r.name === "Jordan Koetsier")!;
-    expect(j1).toMatchObject({ area: "NF", areaAuto: false, miles: 391.5, milesAuto: false, rate: 0.2, rateAuto: true, tickets: 26, ticketsAuto: true, mileage: 78.3 });
+    expect(j1).toMatchObject({ area: "NF", areaAuto: false, miles: 391.5, milesAuto: false, rate: 0.2, tickets: 26, ticketsAuto: true, mileage: 78.3 });
     expect(j1.bonus).toMatchObject({ perTicket: 10, amount: 260 });
     expect(j1.payrollBonus).toEqual([260]);
     expect(j1.payrollMileage).toEqual([]);
@@ -296,7 +297,7 @@ describe("buildFlashPayGroups", () => {
       ],
       payroll: new Map(),
       carIq,
-      rates,
+      ratesOn,
     });
     const row = (w: number, n: string) => g[w].rows.find((r) => r.name === n)!;
     expect([row(0, "Jonathan Knox").miles, row(1, "Jonathan Knox").miles]).toEqual([397.6, 397.6]); // same route, later trip too
@@ -312,7 +313,7 @@ describe("buildFlashPayGroups", () => {
       saved: [{ id: "a", profileId: "mt", technicianName: "Michael Taylor", periodStart: "2026-09-27", periodEnd: "2026-10-03", area: null, miles: 178, mileageRate: null, tickets: null, days: null, allowance: null, notes: null }],
       payroll: new Map(),
       carIq,
-      rates,
+      ratesOn,
     });
     expect(g[0].rows[0].miles).toBeNull();
   });
@@ -324,9 +325,97 @@ describe("buildFlashPayGroups", () => {
       saved: [{ id: "x", profileId: null, technicianName: "Justin alvarez", periodStart: "2026-09-13", periodEnd: "2026-09-26", area: null, miles: 315, mileageRate: 0.5, tickets: 43, days: 10, allowance: 415, notes: null }],
       payroll: new Map(),
       carIq,
-      rates,
+      ratesOn,
     });
     expect(g.map((x) => x.week)).toEqual([1, null, 2]);
-    expect(g[1].rows[0]).toMatchObject({ name: "Justin alvarez", mileage: 157.5, allowance: 415, days: 10, bonus: null });
+    // No account, so no Car IQ status — the 0.5 typed on the row isn't used.
+    expect(g[1].rows[0]).toMatchObject({ name: "Justin alvarez", rate: null, carIq: null, mileage: null, allowance: 415, days: 10, bonus: null });
+  });
+  it("the rate comes only from Car IQ: a rate saved on the row is ignored", () => {
+    const g = buildFlashPayGroups({
+      periodStart: "2026-11-08",
+      periodEnd: "2026-11-21",
+      trips: [],
+      saved: [
+        { id: "j", profileId: "jordan", technicianName: "Jordan Koetsier", periodStart: "2026-11-08", periodEnd: "2026-11-14", area: "NF", miles: 100, mileageRate: 0.5, tickets: null, days: null, allowance: null, notes: null },
+        { id: "m", profileId: "mikkel", technicianName: "Mikkel Brown", periodStart: "2026-11-08", periodEnd: "2026-11-14", area: "NO", miles: 100, mileageRate: 0.2, tickets: null, days: null, allowance: null, notes: null },
+        { id: "n", profileId: "newbie", technicianName: "New Tech", periodStart: "2026-11-08", periodEnd: "2026-11-14", area: "NO", miles: 100, mileageRate: 0.2, tickets: null, days: null, allowance: null, notes: null },
+      ],
+      payroll: new Map(),
+      carIq: (id) => (id === "newbie" ? null : id !== "mikkel"),
+      ratesOn,
+    });
+    const row = (n: string) => g[0].rows.find((r) => r.name === n)!;
+    expect(row("Jordan Koetsier")).toMatchObject({ carIq: true, rate: 0.2, mileage: 20 });
+    expect(row("Mikkel Brown")).toMatchObject({ carIq: false, rate: 0.5, mileage: 50 });
+    expect(row("New Tech")).toMatchObject({ carIq: null, rate: null, mileage: null }); // not set on the Car IQ page
+  });
+  it("uses the Car IQ status and the rates in effect on the week's last day", () => {
+    const seen: string[] = [];
+    const g = buildFlashPayGroups({
+      periodStart: "2026-11-08",
+      periodEnd: "2026-11-21",
+      trips: [{ id: "t", profileId: "jordan", name: "Jordan Koetsier", origin: "Asheville", destination: "Norfolk", start: "2026-11-08", end: "2026-11-21" }],
+      saved: [{ id: "s", profileId: "jordan", technicianName: "Jordan Koetsier", periodStart: "2026-11-08", periodEnd: "2026-11-14", area: "NF", miles: 100, mileageRate: null, tickets: null, days: null, allowance: null, notes: null }],
+      payroll: new Map(),
+      carIq: (_id, date) => {
+        seen.push(date);
+        return date < "2026-11-20"; // Car IQ removed 11/20
+      },
+      ratesOn: (date) => (date >= "2026-11-15" ? { with: 0.25, without: 0.55 } : { with: 0.2, without: 0.5 }), // new rates from 11/15
+    });
+    expect(seen).toEqual(["2026-11-14", "2026-11-21"]);
+    expect([g[0].rows[0].rate, g[1].rows[0].rate]).toEqual([0.2, 0.55]);
+  });
+});
+
+describe("flashTripCar — rental or not, from the trip's fields", () => {
+  it("Rental Car naming a company, dates, a rate or a Car Rental expense = rental", () => {
+    expect(flashTripCar({ rentalCar: "Enterprise" })).toMatchObject({ kind: "rental", company: "Enterprise" });
+    expect(flashTripCar({ rentalCar: "Enterprise/ PENDING", carRentalNeeded: true })).toMatchObject({ kind: "rental", company: "Enterprise/ PENDING" });
+    expect(flashTripCar({ rentalCar: "N/A", rentalRate: 542.28 })).toMatchObject({ kind: "rental", company: null, rate: 542.28 });
+    expect(flashTripCar({ rentalStartDate: "2026-11-08", rentalEndDate: "2026-11-21" })).toMatchObject({ kind: "rental", start: "2026-11-08", end: "2026-11-21" });
+    expect(flashTripCar({ rentalExpense: 186.62 })).toMatchObject({ kind: "rental", expense: 186.62 });
+  });
+  it("company car / vehicle", () => {
+    expect(flashTripCar({ rentalCar: "COMPANY VEHICLE" }).kind).toBe("company");
+    expect(flashTripCar({ rentalCar: "COMPANY CAR", carRentalNeeded: true }).kind).toBe("company");
+  });
+  it("needed but nothing booked; N/A, blank, $0 = own car", () => {
+    expect(flashTripCar({ carRentalNeeded: true, rentalCar: "N/A", rentalRate: 0, rentalExpense: 0 }).kind).toBe("needed");
+    expect(flashTripCar({ rentalCar: "N/A" }).kind).toBe("own");
+    expect(flashTripCar({ rentalCar: "NA", rentalExpense: 0 }).kind).toBe("own");
+    expect(flashTripCar({}).kind).toBe("own");
+  });
+});
+
+describe("buildFlashPayGroups — car per week", () => {
+  const rates = () => ({ with: 0.2, without: 0.5 });
+  const trips = [
+    { id: "a", profileId: "matt", name: "Matt Simmons", origin: "Columbus", destination: "New Orleans", start: "2026-11-07", end: "2026-11-14", car: flashTripCar({}) },
+    { id: "b", profileId: "matt", name: "Matt Simmons", origin: "New Orleans", destination: "Mobile", start: "2026-11-14", end: "2026-11-21", car: flashTripCar({ rentalCar: "Enterprise" }) },
+    { id: "c", profileId: "jeff", name: "Jeff Hale", origin: "Mobile", destination: "Norfolk", start: "2026-11-08", end: "2026-11-21", car: flashTripCar({ rentalCar: "COMPANY CAR" }) },
+  ];
+  const saved = [{ id: "s", profileId: "dan", technicianName: "Dan Ruiz", periodStart: "2026-11-08", periodEnd: "2026-11-14", area: "NO", miles: 10, mileageRate: null, tickets: null, days: null, allowance: null, notes: null }];
+  const g = buildFlashPayGroups({ periodStart: "2026-11-08", periodEnd: "2026-11-21", trips, saved, payroll: new Map(), carIq: () => null, ratesOn: rates });
+  const car = (w: number, name: string) => g[w].rows.find((r) => r.name === name)!.car;
+  it("the most rental-like trip that week decides; every trip is listed", () => {
+    expect(car(0, "Matt Simmons").kind).toBe("rental"); // own-car trip + rental trip starting 11/14
+    expect(car(0, "Matt Simmons").trips.map((x) => x.trip.id)).toEqual(["a", "b"]);
+    expect(car(1, "Matt Simmons").kind).toBe("rental");
+    expect(car(0, "Jeff Hale").kind).toBe("company");
+  });
+  it("no trip that week → unknown", () => {
+    expect(car(0, "Dan Ruiz")).toEqual({ kind: null, trips: [] });
+  });
+  it("a Car pick saved on the row (old Car dropdown) is ignored — the trip's stays", () => {
+    const picked = [
+      { ...saved[0], profileId: "matt", technicianName: "Matt Simmons", car: "own" as const },
+      { ...saved[0], id: "s2", car: "rental" as const },
+    ];
+    const g2 = buildFlashPayGroups({ periodStart: "2026-11-08", periodEnd: "2026-11-21", trips, saved: picked, payroll: new Map(), carIq: () => null, ratesOn: rates });
+    const row = (name: string) => g2[0].rows.find((r) => r.name === name)!.car;
+    expect(row("Matt Simmons").kind).toBe("rental");
+    expect(row("Dan Ruiz").kind).toBeNull();
   });
 });

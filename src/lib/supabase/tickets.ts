@@ -14,7 +14,7 @@ import { supabase } from "./client";
 import { selectAllPages } from "./selectAllPages";
 import { invalidateErBackfillIds } from "./erBackfill";
 import { statusGroupOf, type Ticket } from "@/lib/ticketData";
-import { mapSource, mapSourceFromTicketNumber } from "@/lib/mfgSource";
+import { resolveTicketSource } from "@/lib/mfgSource";
 import { syncMileageForTicketDay } from "./mileage";
 import { bool, sanitizeLocation, buildServicePowerPayloads, parseScheduleDateForSql } from "@/lib/servicePowerPayloads";
 export { buildServicePowerPayloads };
@@ -48,35 +48,10 @@ function runUnderTicketLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
 
 
 
-// Re-resolve a stored ticket_source value through the MfgId map. Rows synced
-// before a code was mapped will have raw codes like "I990" persisted; this
-// keeps the UI display consistent without forcing a re-sync.
-//
-// Also applies the ticket-number-prefix override so historical rows that
-// were saved with a stale Work Order Source (e.g. an Electrolux ticket
-// stored as "ASSURANT SOLUTIONS" because SP filed it under Assurant's
-// MfgId) self-correct on read without needing an SP re-sync.
-//
-// Skipped when the row was manually edited (source_edited_by_user = true)
-// so an admin's correction is honored above every automatic rule.
-function resolveSource(
-  raw: string,
-  ticketNo?: string | null,
-  sourceEditedByUser?: boolean,
-): string {
-  const v = String(raw || "").trim();
-  if (sourceEditedByUser) return v;
-  // Ticket-number prefix override wins (e.g. numbers starting with
-  // "1007" are Electrolux even when SP tagged them Assurant).
-  const byTicket = mapSourceFromTicketNumber(ticketNo);
-  if (byTicket) return byTicket;
-  if (!v) return "";
-  // If the value looks like a code (e.g. "I990", "K100"), try mapping it.
-  if (/^[A-Z]\d{2,4}$/.test(v.toUpperCase())) {
-    return mapSource(v, null, ticketNo) || v;
-  }
-  return v;
-}
+// Re-resolve a stored ticket_source value (MfgId codes, the ticket-number
+// prefix override, hand edits win) — see resolveTicketSource in mfgSource.ts,
+// shared with BizOps → Warranty Company Branches.
+const resolveSource = resolveTicketSource;
 
 /**
  * Map a joined Supabase row (ticket + customer) back to the flat UI Ticket.

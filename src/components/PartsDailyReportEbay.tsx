@@ -2214,17 +2214,24 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
               {(() => {
                 // Where this part # is Listed now — a Shipped order dated 11/25 on
                 // marks the oldest listing at its branch Sold and takes it off
-                // Part Inventory (Truck Stock) there.
+                // Part Inventory (Truck Stock) there. Any other Shipped order
+                // takes its Qty off that branch's row itself (migration 0502);
+                // either way it gets a line on Truck Stock → Sold.
                 if (!orderDraft.partNo.trim()) return null;
                 const listed = listedChoicesFor(orderDraft.partNo);
                 const stock = stockRows === null ? null : stockChoicesFor(orderDraft.partNo);
                 const pickedListed = listed.find((c) => branchMatchKey(c.branch) === branchMatchKey(orderDraft.branch));
+                const shipped = orderDraft.status === "Shipped";
+                const sellsListing = !!pickedListed && shipped && orderDraft.orderDate >= "2026-11-25";
+                // The row a sale with no listing takes from — the same match a listing uses.
+                const directRow = shipped && !sellsListing && stockRows !== null ? stockMatchFor({ branch: orderDraft.branch, partNo: orderDraft.partNo }) : null;
+                const directTake = directRow ? Math.min(Math.max(1, orderDraft.quantity || 1), Math.max(0, directRow.quantity)) : 0;
                 return (
                   <div className="mt-3 rounded-md border border-white/10 bg-white/5 px-3 py-2 text-xs">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="font-semibold text-muted-foreground uppercase tracking-wide text-[10px] mr-1">Listed on eBay</span>
                       {listed.length === 0 ? (
-                        <span className="text-amber-300">No Listed listing for {orderDraft.partNo.trim()} — a Shipped order won't change Part Inventory.</span>
+                        <span className="text-muted-foreground">No Listed listing for {orderDraft.partNo.trim()}.</span>
                       ) : (
                         listed.map((c) => {
                           const ebayBranch = ebayBranchFor(c.branch) ?? c.branch;
@@ -2249,9 +2256,20 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
                         : stock
                           ? "Not in Part Inventory at any branch."
                           : "Looking up Part Inventory…"}
-                      {listed.length > 0 && !pickedListed && <span className="ml-2 text-amber-300">Not listed at {orderDraft.branch || "this branch"} — pick the branch above.</span>}
-                      {pickedListed && orderDraft.status === "Shipped" && orderDraft.orderDate >= "2026-11-25" && (
-                        <span className="ml-2 text-emerald-300">Saving marks the {pickedListed.branch} listing Sold and takes it off Part Inventory.</span>
+                      {listed.length > 0 && !pickedListed && <span className="ml-2 text-amber-300">Not listed at {orderDraft.branch || "this branch"} — pick the branch above if it sold from there.</span>}
+                      {sellsListing && (
+                        <span className="ml-2 text-emerald-300">Saving marks the {pickedListed!.branch} listing Sold and takes it off Part Inventory.</span>
+                      )}
+                      {shipped && !sellsListing && stockRows !== null && (
+                        directRow && directTake > 0 ? (
+                          <span className="ml-2 text-emerald-300">
+                            Saving takes {directTake} off {directRow.branch}'s Part Inventory ({directRow.partNo}, {directRow.quantity} on hand) and lists it on Truck Stock → Sold — don't also mark it SOLD there.
+                          </span>
+                        ) : (
+                          <span className="ml-2 text-amber-300">
+                            {directRow ? `${directRow.branch} has none of it left` : `Not in Part Inventory at ${orderDraft.branch || "this branch"}`} — saving puts it on Truck Stock → Sold flagged, nothing comes off.
+                          </span>
+                        )
                       )}
                     </div>
                   </div>
