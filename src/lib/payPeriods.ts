@@ -14,6 +14,19 @@ export interface PayPeriod {
   end: string;
 }
 
+/**
+ * Everything dated before AHS payroll began (FIRST_PAY_PERIOD_START) as one
+ * range, so Admin → Payroll Locks can freeze it with a single lock —
+ * off-cycle ranges like 08/27 – 09/12 included.
+ */
+export const PRE_AHS_PERIOD: PayPeriod = { start: "1900-01-01", end: addDaysISO(FIRST_PAY_PERIOD_START, -1) };
+export const isPreAhsPeriod = (start: string, end: string) => start === PRE_AHS_PERIOD.start && end === PRE_AHS_PERIOD.end;
+
+/** "09/13/2026 – 09/26/2026", or "Before 09/13/2026 (pre-AHS)" for PRE_AHS_PERIOD. */
+export function formatLockPeriod(start: string, end: string, fmt: (iso: string) => string): string {
+  return isPreAhsPeriod(start, end) ? `Before ${fmt(FIRST_PAY_PERIOD_START)} (pre-AHS)` : `${fmt(start)} – ${fmt(end)}`;
+}
+
 const DAY_MS = 86_400_000;
 const dayNumber = (iso: string) => Math.round(Date.parse(`${iso.slice(0, 10)}T00:00:00Z`) / DAY_MS);
 

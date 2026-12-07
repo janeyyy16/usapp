@@ -48,6 +48,7 @@ import {
 import { todayISO as userTodayISO, formatTimeInZone, timeZoneLabel } from "@/lib/localDate";
 import { technicianTimeZone, timeZoneForState } from "@/lib/attendanceGrace";
 import type { AttendanceAdjustments } from "@/lib/payrollAttendanceExport";
+import { formatLockPeriod } from "@/lib/payPeriods";
 
 interface Props {
   profileId: string;
@@ -1453,7 +1454,7 @@ export function EmployeePayrollDetailModal({
         <div className="overflow-y-auto flex-1 p-3 space-y-3">
           {lockHit && (
             <p className="rounded-md border border-red-400/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
-              🔒 Payroll for {lockHit.periodStart} – {lockHit.periodEnd} locked {formatCentral(lockHit.lockAt)}.{" "}
+              🔒 Payroll for {formatLockPeriod(lockHit.periodStart, lockHit.periodEnd, (d) => d)} locked {formatCentral(lockHit.lockAt)}.{" "}
               {isLockedNow(lockHit)
                 ? "Hours, attendance, rates and pay mode can't be changed. An Admin can reopen it from Admin → Payroll Locks."
                 : "It's reopened, but not for you or not for this employee — view only."}

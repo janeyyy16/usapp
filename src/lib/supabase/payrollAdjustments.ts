@@ -1,12 +1,10 @@
 /**
  * Payroll adjustments (migrations 0393 + 0394) — reimbursements (+),
  * deductions (−) and tax (a % of gross pay, −) for one employee in one pay period, entered on Accounting → Payroll's
- * employee popup. For PH payroll (everyone) and US Office staff (Parts
- * Manager, Parts Team Leader, Parts, Admin-level) — not technicians, who
+ * employee popup. For everyone on US and PH payroll — not technicians, who
  * have their own custom pay lines (techPayroll.ts's tech_custom_pay_items).
  */
 import { supabase } from "./client";
-import { normalizeRole } from "@/lib/roleLabels";
 
 export type PayrollAdjustmentKind = "reimbursement" | "deduction" | "tax";
 
@@ -143,15 +141,13 @@ export function sumPayrollAdjustments(
   return { reimbursements, deductions, tax, net: round3(reimbursements - deductions - tax) };
 }
 
-const US_OFFICE_ADJUSTMENT_ROLES = new Set(["PARTS_MANAGER", "PARTS_TEAM_LEADER", "PARTS", "FINANCE", "ACCOUNTING_MANAGER", "ADMIN", "SUPERADMIN", "SUPERSUPERADMIN"]);
-
 /**
- * Who gets adjustments: everyone on PH payroll; on US payroll only Office
- * staff — Parts Manager, Parts Team Leader, Parts, Accounting, Admin-level (primary or
- * extra role). Never a technician / anyone with a Tech Activity Report.
+ * Who gets adjustments: everyone on US and PH payroll, any role or
+ * department, deactivated included (their last pay may still need lines).
+ * Never a technician / a tech-portion row — those use the Tech Activity
+ * Report's own custom and tax lines. (US rows start with the default tax
+ * lines; PH rows don't — see PayrollAdjustmentsSection's showDefaultTaxLines.)
  */
-export function payrollAdjustmentsEligible(emp: { country?: string | null; role?: string | null; extraRoles?: string[] | null }, isTechnician: boolean): boolean {
-  if (isTechnician) return false;
-  if (emp.country === "PH") return true;
-  return [emp.role, ...(emp.extraRoles ?? [])].some((r) => US_OFFICE_ADJUSTMENT_ROLES.has(normalizeRole(r)));
+export function payrollAdjustmentsEligible(_emp: { country?: string | null; role?: string | null; extraRoles?: string[] | null }, isTechnician: boolean): boolean {
+  return !isTechnician;
 }

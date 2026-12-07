@@ -131,7 +131,7 @@ import { NewPromotionsButton } from "@/components/NewPromotionsButton";
 import { NewHiresFormsButton } from "@/components/NewHiresFormsButton";
 import { logModuleActivity, getModuleActivityLog, getModuleActivityLogByAction, moduleActivityActionLabel, MODULE_ACTIVITY_ACTION_LABELS, type ModuleActivityLogEntry } from "@/lib/supabase/moduleActivityLog";
 import { todayISO, formatISODate, localISODate } from "@/lib/localDate";
-import { currentPayPeriod, isPayPeriod, listPayPeriods } from "@/lib/payPeriods";
+import { currentPayPeriod, formatLockPeriod, isPayPeriod, listPayPeriods } from "@/lib/payPeriods";
 import { toast } from "sonner";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -1836,7 +1836,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
   // and per-area limits are left to the detail modal and the database.
   const genLocked = isLockedFor(genLock, { editorId: myProfileId }, lockClock);
   const genLockedNotice = genLocked && genLock
-    ? `Payroll for ${formatISODate(genLock.periodStart)} – ${formatISODate(genLock.periodEnd)} locked ${formatCentral(genLock.lockAt)}.`
+    ? `Payroll for ${formatLockPeriod(genLock.periodStart, genLock.periodEnd, formatISODate)} locked ${formatCentral(genLock.lockAt)}.`
     : null;
   const payPeriodOptions = useMemo(() => listPayPeriods(), []);
 
@@ -2384,8 +2384,8 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
   useEffect(() => { void loadReviewMarks(); }, [loadReviewMarks]);
 
   // Reimbursements / deductions for the picked period (migration 0393),
-  // per employee — PH payroll and US Office staff only (see
-  // payrollAdjustmentsEligible); technicians have their own custom lines.
+  // per employee — everyone on US and PH payroll except technicians (see
+  // payrollAdjustmentsEligible), who have their own custom lines.
   const [adjustmentsByProfile, setAdjustmentsByProfile] = useState<Map<string, PayrollAdjustment[]>>(new Map());
   const loadAdjustments = useCallback(async () => {
     if (!genStart || !genEnd || genStart > genEnd) {
@@ -5189,7 +5189,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
                 : "border-sky-400/30 bg-sky-500/10 text-sky-200"
               }`}>
                 {genLockState.kind === "locked" ? (
-                  <>🔒 <b>Locked.</b> Payroll for {formatISODate(genLock.periodStart)} – {formatISODate(genLock.periodEnd)} closed {formatCentral(genLock.lockAt)}. Everything is view-only; Internal Notes stay open. An Admin can reopen it from Admin → Payroll Locks.</>
+                  <>🔒 <b>Locked.</b> Payroll for {formatLockPeriod(genLock.periodStart, genLock.periodEnd, formatISODate)} closed {formatCentral(genLock.lockAt)}. Everything is view-only; Internal Notes stay open. An Admin can reopen it from Admin → Payroll Locks.</>
                 ) : genLockState.kind === "reopened" ? (
                   <>
                     🔓 <b>{isScopedReopen(genLockState.scope) ? "Partly reopened" : "Reopened"}</b> until {formatCentral(genLockState.until)} ({timeLeft(genLockState.until, lockClock)} left){genLockState.reason ? `: ${genLockState.reason}` : ""}. It locks again by itself then.
@@ -5197,7 +5197,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
                     {genLocked && <> It isn't reopened for you, so this page stays view-only.</>}
                   </>
                 ) : (
-                  <>⏳ <b>Payroll cutoff:</b> {formatCentral(genLockState.lockAt)} ({timeLeft(genLockState.lockAt, lockClock)} left). After that, nothing in {formatISODate(genLock.periodStart)} – {formatISODate(genLock.periodEnd)} can be changed.</>
+                  <>⏳ <b>Payroll cutoff:</b> {formatCentral(genLockState.lockAt)} ({timeLeft(genLockState.lockAt, lockClock)} left). After that, nothing in {formatLockPeriod(genLock.periodStart, genLock.periodEnd, formatISODate)} can be changed.</>
                 )}
               </div>
             )}
