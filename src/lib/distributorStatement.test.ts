@@ -1,0 +1,152 @@
+import { describe, expect, it } from "vitest";
+import { cleanStatementPo, matchStatementLines, parseMarconeStatement, statementChecks, statementLineType, statementMoney, statementPo, statementRaNo, statementTotals } from "./distributorStatement";
+
+// Rows as the page builds them from the PDF: one array of text cells per printed line.
+const rows = (s: string) =>
+  s
+    .trim()
+    .split("\n")
+    .map((l) => l.split(" | "));
+
+const SAMPLE = rows(`
+November 2026 CUSTOMER STATEMENT
+Account | *To Be Applied on 12/15/2026
+162468 | ($365.19)
+Marcone | Balance Due 12/20/2026
+PO Box 88177
+$90.00
+Milwaukee, WI 53288-8177
+OPEN CREDITS &PAYMENTS
+Date | Document | Description | Due Date | Credit Amt. | Remaining Credit | Balance Due | Select
+10/29/2026 | 78407507 | 7220516 | 10/29/2026 | ($266.64) | ($266.64) | $0.00
+10/30/2026 | 78446421 | 1008499217-11-CB | 10/30/2026 | ($98.55) | ($98.55) | $0.00
+($365.19) | ($365.19)
+Apply to Oldest [_]
+OPEN INVOICES
+Date | Document | Description | Due Date | Invoice Amt. | Open | Balance Due | Select
+09/30/2026 | 77610914 | 1008652324-12-SL | 10/30/2026 | $344.50 | $344.50 | $0.00
+10/15/2026 | 78045283 | 1008515321-10-NV an | 11/14/2026 | $12.49 | $12.49 | $0.00
+10/16/2026 | 78083933 | 1008841111-10-ATL | 11/15/2026 | $8.20 | $8.20 | $0.00
+11/30/2026 | 79260849 | 1009751873-10-CB-2 | 12/30/2026 | $90.00 | $90.00 | $90.00
+$455.19 | $455.19 | $90.00
+Aged Summary by 11/30/2026 (by Posting Date)
+30 Day | 60 Day | 90 Day | 120 Day | 120+ Days
+USD | ($275.19) | $20.69 | $344.50 | $0.00 | $0.00
+`);
+
+describe("statementMoney", () => {
+  it("reads printed amounts, brackets as negative", () => {
+    expect(statementMoney("($266.64)")).toBe(-266.64);
+    expect(statementMoney("$1,618.17")).toBe(1618.17);
+    expect(statementMoney("$0.00")).toBe(0);
+    expect(statementMoney("Select")).toBeNaN();
+  });
+});
+
+describe("parseMarconeStatement", () => {
+  const p = parseMarconeStatement(SAMPLE);
+
+  it("reads the header", () => {
+    expect(p.accountNo).toBe("162468");
+    expect(p.statementMonth).toBe("2026-11-01");
+    expect(p.title).toBe("November 2026 CUSTOMER STATEMENT");
+    expect(p.creditsApplyDate).toBe("2026-12-15");
+    expect(p.creditsTotal).toBe(-365.19);
+    expect(p.balanceDueDate).toBe("2026-12-20");
+    expect(p.balanceDue).toBe(90);
+    expect(p.agedAsOf).toBe("2026-11-30");
+    expect(p.aged).toEqual({ d30: -275.19, d60: 20.69, d90: 344.5, d120: 0, d120plus: 0 });
+  });
+
+  it("reads every line into its section, in order", () => {
+    expect(p.lines.filter((l) => l.section === "credit").map((l) => l.documentNo)).toEqual(["78407507", "78446421"]);
+    expect(p.lines.filter((l) => l.section === "invoice").map((l) => l.lineNo)).toEqual([1, 2, 3, 4]);
+    const fee = p.lines.find((l) => l.documentNo === "78045283")!;
+    expect(fee).toMatchObject({ description: "1008515321-10-NV an", docDate: "2026-10-15", dueDate: "2026-11-14", amount: 12.49, openAmount: 12.49, balanceDue: 0 });
+    expect(p.skipped).toEqual([]);
+  });
+
+  it("checks the lines against the statement's own totals", () => {
+    const checks = statementChecks(p);
+    expect(checks.length).toBeGreaterThanOrEqual(6);
+    expect(checks.filter((c) => !c.ok)).toEqual([]);
+    expect(statementTotals(p.lines)).toMatchObject({ credits: -365.19, invoices: 455.19, balanceDue: 90, creditCount: 2, invoiceCount: 4 });
+  });
+
+  it("flags a line that doesn't add up", () => {
+    const bad = parseMarconeStatement(SAMPLE.map((r) => (r[1] === "79260849" ? [...r.slice(0, 6), "$80.00"] : r)));
+    expect(statementChecks(bad).find((c) => c.label.startsWith("Balance Due"))?.ok).toBe(false);
+  });
+
+  it("refuses a PDF that isn't a Marcone statement", () => {
+    expect(() => parseMarconeStatement(rows("Invoice\nSomething | $1.00"))).toThrow(/customer statement/i);
+    expect(() => parseMarconeStatement(rows("Acme November 2026 CUSTOMER STATEMENT\nx"))).toThrow(/Marcone/);
+  });
+});
+
+describe("matchStatementLines", () => {
+  const p = parseMarconeStatement(SAMPLE);
+  const t = (id: string, ticketNo: string, location: string) => ({ id, ticketNo, location, status: "Completed" });
+  const tickets = [t("t1", "1008652324-12", "St. Louis"), t("t2", "1009751873-10", "Columbus"), t("t3", "OTHER-1", "Memphis")];
+  const byNo = new Map(tickets.map((x) => [x.ticketNo.toUpperCase(), x]));
+  const byId = new Map(tickets.map((x) => [x.id, x]));
+  const part = (id: string, ticketId: string, over: Partial<{ invoiceNo: string; creditNo: string; raNo: string }>) => ({ id, ticketId, partNo: "P" + id, status: "Used", invoiceNo: "", creditNo: "", raNo: "", ...over });
+  const parts = [
+    part("a", "t1", { invoiceNo: "77610914-1" }),
+    part("b", "t1", { invoiceNo: "77610914-2" }),
+    part("c", "t3", { creditNo: "78446421" }),
+    part("d", "t3", { raNo: "7220516" }),
+  ];
+  const m = matchStatementLines(p.lines, parts, byNo, byId);
+  const at = (doc: string) => m.get(`${p.lines.find((l) => l.documentNo === doc)!.section}:${p.lines.find((l) => l.documentNo === doc)!.lineNo}`)!;
+
+  it("ties an invoice to the part lines with its invoice #", () => {
+    expect(at("77610914")).toMatchObject({ partVia: "invoice", branch: "St. Louis" });
+    expect(at("77610914").parts.map((x) => x.id)).toEqual(["a", "b"]);
+    expect(at("77610914").tickets.map((x) => x.ticketNo)).toEqual(["1008652324-12"]);
+  });
+
+  it("ties a credit by Credit #, and an RA credit by RA #", () => {
+    expect(at("78446421")).toMatchObject({ partVia: "credit", branch: "Memphis" });
+    expect(at("78407507")).toMatchObject({ partVia: "ra" });
+    expect(at("78407507").tickets[0].ticketNo).toBe("OTHER-1");
+  });
+
+  it("falls back to the PO #'s ticket, then to its branch code", () => {
+    expect(at("79260849")).toMatchObject({ partVia: null, branch: "Columbus" });
+    expect(at("79260849").tickets[0].ticketNo).toBe("1009751873-10");
+    expect(at("78083933")).toMatchObject({ partVia: null, tickets: [], branch: "Atlanta" });
+  });
+});
+
+describe("statementPo", () => {
+  it("splits our PO # into ticket # and branch", () => {
+    expect(statementPo("1008652324-12-SL")).toEqual({ ticketCandidates: ["1008652324-12"], branchCode: "SL", branch: "St. Louis" });
+    expect(statementPo("26001511734DF-NV-3")).toMatchObject({ ticketCandidates: ["26001511734DF"], branch: "Nashville" });
+    expect(statementPo("SA-4927270-RL-2")).toMatchObject({ ticketCandidates: ["SA-4927270"], branchCode: "RL" });
+    expect(statementPo("1008841111-10-ATL-4").branch).toBe("Atlanta");
+  });
+
+  it("cleans the text Marcone cuts or adds", () => {
+    expect(cleanStatementPo("1008515321-10-NV an")).toBe("1008515321-10-NV");
+    expect(cleanStatementPo("26001175133DF-SV, 2")).toBe("26001175133DF-SV");
+    expect(cleanStatementPo("O-3343398915BL -MG")).toBe("O-3343398915BL-MG");
+    expect(statementPo("SA-5135936-1117-MB-").ticketCandidates).toEqual(["SA-5135936-1117", "SA-5135936"]);
+    expect(statementPo("26001274446DFB-MP").ticketCandidates).toEqual(["26001274446DFB", "26001274446DF"]);
+  });
+
+  it("tells a returned part (RA #) from a PO credit, and a return label from a PO invoice", () => {
+    expect(statementLineType({ section: "credit", description: "7220516" })).toBe("return");
+    expect(statementLineType({ section: "credit", description: "SA-5497662-NV" })).toBe("po-credit");
+    expect(statementLineType({ section: "invoice", description: "REA#7197253" })).toBe("return-label");
+    expect(statementLineType({ section: "invoice", description: "1008652324-12-SL" })).toBe("po-invoice");
+  });
+
+  it("has no ticket for an RA # or a code-less description", () => {
+    expect(statementPo("7220516").ticketCandidates).toEqual([]);
+    expect(statementPo("REA#7197253").branch).toBe("");
+    expect(statementRaNo("7220516")).toBe("7220516");
+    expect(statementRaNo("REA#7197253")).toBe("7197253");
+    expect(statementRaNo("1008652324-12-SL")).toBeNull();
+  });
+});

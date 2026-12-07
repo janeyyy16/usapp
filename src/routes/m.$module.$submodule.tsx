@@ -51,6 +51,7 @@ const NeedClaimList = lazy(() => import("@/components/NeedClaimList").then((m) =
 const ClaimList = lazy(() => import("@/components/ClaimList").then((m) => ({ default: m.ClaimList })));
 const DistributorPartsClaimsPage = lazy(() => import("@/components/DistributorPartsClaimsPage").then((m) => ({ default: m.DistributorPartsClaimsPage })));
 const OowMonthlyReportPage = lazy(() => import("@/components/OowMonthlyReportPage").then((m) => ({ default: m.OowMonthlyReportPage })));
+const MarconeStatementPage = lazy(() => import("@/components/MarconeStatementPage").then((m) => ({ default: m.MarconeStatementPage })));
 const WarrantyBranchesPage = lazy(() => import("@/components/WarrantyBranchesPage").then((m) => ({ default: m.WarrantyBranchesPage })));
 const AuthorizationStatus = lazy(() => import("@/components/AuthorizationStatus").then((m) => ({ default: m.AuthorizationStatus })));
 const ClaimCalendarMonthly = lazy(() => import("@/components/ClaimCalendarMonthly").then((m) => ({ default: m.ClaimCalendarMonthly })));
@@ -532,6 +533,8 @@ function SubModule() {
         ? <DistributorPartsClaimsPage mod={mod} sub={sub} />
         : (sub as any).custom === "oow-monthly-report"
         ? <OowMonthlyReportPage mod={mod} sub={sub} />
+        : (sub as any).custom === "marcone-statement"
+        ? <MarconeStatementPage mod={mod} sub={sub} />
         : (sub as any).custom === "authorization-status"
         ? <AuthorizationStatus mod={mod} sub={sub} />
         : (sub as any).custom === "pre-auth"

@@ -1,0 +1,775 @@
+/**
+ * Claims → Marcone Statement (custom: "marcone-statement", migration 0508).
+ * Marcone's monthly CUSTOMER STATEMENT in AHS: credits to be applied,
+ * balance due, aged summary, every Open Credit & Payment and Open Invoice
+ * line — each tied to its AHS ticket (by the PO #) and to the AHS part
+ * lines that carry its invoice # / Credit # / RA #. A month is added by
+ * uploading the statement PDF; it's read in the browser, checked against
+ * the statement's own totals, then saved. Rules: lib/distributorStatement.ts.
+ */
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { AlertTriangle, CheckCircle2, ChevronLeft, Download, Loader2, RefreshCw, Trash2, Upload, X, XCircle } from "lucide-react";
+import { toast } from "sonner";
+import type { ModuleDef, SubModuleDef } from "@/lib/modules";
+import { useSmartBack } from "@/hooks/useSmartBack";
+import { useAuth } from "@/lib/auth";
+import { BrandedLoader } from "@/components/BrandedLoader";
+import { withIncludedRoles } from "@/lib/roleLabels";
+import { uniqueBranches } from "@/lib/branchName";
+import {
+  STATEMENT_LINE_TYPE_LABEL,
+  STATEMENT_ROLES,
+  matchStatementLines,
+  parseMarconeStatement,
+  round2,
+  statementChecks,
+  statementInvoiceKey,
+  statementLineKey,
+  statementLineType,
+  statementMonthLabel,
+  statementPo,
+  statementRaNo,
+  statementTicketCandidates,
+  statementTotals,
+  type ParsedStatement,
+  type StatementLine,
+  type StatementLineMatch,
+  type StatementLineType,
+  type StatementPartRef,
+  type StatementSection,
+  type StatementTicketRef,
+} from "@/lib/distributorStatement";
+import {
+  deleteStatement,
+  getMarconePartRefs,
+  getStatementLines,
+  getStatements,
+  getStatementTickets,
+  isStatementMigrationMissing,
+  saveStatement,
+  type SavedStatement,
+} from "@/lib/supabase/distributorStatements";
+
+const usd = (n: number) => Math.abs(n).toLocaleString("en-US", { style: "currency", currency: "USD" });
+/** As printed: negatives in brackets. */
+const money = (n: number) => (round2(n) < 0 ? `(${usd(n)})` : usd(n));
+const mdy = (iso: string) => (iso ? `${iso.slice(5, 7)}/${iso.slice(8, 10)}/${iso.slice(0, 4)}` : "");
+const plural = (n: number, w: string) => `${n.toLocaleString()} ${w}${n === 1 ? "" : "s"}`;
+const ROW_CAP = 400;
+
+type Tab = StatementSection | "branch";
+type AhsFilter = "" | "no-ticket" | "no-part";
+type SortKey = "docDate" | "documentNo" | "description" | "ticket" | "branch" | "dueDate" | "amount" | "balanceDue";
+
+const NO_BRANCH = "(no branch)";
+const branchOf = (m: StatementLineMatch | undefined) => (m?.branch ? uniqueBranches([m.branch])[0] ?? m.branch : "");
+
+export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDef }) {
+  const navigate = useNavigate();
+  const goBack = useSmartBack(() => navigate({ to: "/m/$module", params: { module: mod.slug } }));
+  const { role, extraRoles } = useAuth();
+  const canAccess = withIncludedRoles([role, ...extraRoles]).some((r) => STATEMENT_ROLES.includes(r));
+
+  const [statements, setStatements] = useState<SavedStatement[]>([]);
+  const [selectedId, setSelectedId] = useState("");
+  const [lines, setLines] = useState<StatementLine[]>([]);
+  const [linesFor, setLinesFor] = useState("");
+  const [parts, setParts] = useState<StatementPartRef[] | null>(null);
+  const [tickets, setTickets] = useState<{ byNo: Map<string, StatementTicketRef>; byId: Map<string, StatementTicketRef> } | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [linesLoading, setLinesLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [ahsError, setAhsError] = useState<string | null>(null);
+  const [needsMigration, setNeedsMigration] = useState(false);
+
+  const [tab, setTab] = useState<Tab>("invoice");
+  const [search, setSearch] = useState("");
+  const [branch, setBranch] = useState("");
+  const [balanceOnly, setBalanceOnly] = useState(false);
+  const [ahsFilter, setAhsFilter] = useState<AhsFilter>("");
+  const [typeFilter, setTypeFilter] = useState<StatementLineType | "">("");
+  const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 } | null>(null);
+  const [showAll, setShowAll] = useState(false);
+
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [upload, setUpload] = useState<{ fileName: string; reading: boolean; parsed?: ParsedStatement; error?: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const selected = statements.find((s) => s.id === selectedId) ?? null;
+
+  const load = async (pick?: string) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const list = await getStatements();
+      setStatements(list);
+      setNeedsMigration(false);
+      setSelectedId((cur) => {
+        const want = pick ?? cur;
+        return list.some((s) => s.id === want) ? want : list[0]?.id ?? "";
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setNeedsMigration(isStatementMigrationMissing(msg) || /migration 0508/.test(msg));
+      setError(msg);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (canAccess) void load();
+    else setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canAccess]);
+
+  // The selected statement's lines, then the AHS part lines + tickets they tie to.
+  useEffect(() => {
+    if (!selectedId) {
+      setLines([]);
+      setLinesFor("");
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      setLinesLoading(true);
+      setTickets(null);
+      setAhsError(null);
+      try {
+        const ls = await getStatementLines(selectedId);
+        if (cancelled) return;
+        setLines(ls);
+        setLinesFor(selectedId);
+        setShowAll(false);
+        try {
+          const ps = parts ?? (await getMarconePartRefs());
+          if (cancelled) return;
+          if (!parts) setParts(ps);
+          const docs = new Set(ls.map((l) => l.documentNo));
+          const ras = new Set(ls.map((l) => statementRaNo(l.description)).filter(Boolean) as string[]);
+          const ticketIds = ps
+            .filter((p) => docs.has(statementInvoiceKey(p.invoiceNo)) || docs.has(statementInvoiceKey(p.creditNo)) || ras.has(p.raNo.trim()))
+            .map((p) => p.ticketId)
+            .filter(Boolean) as string[];
+          const t = await getStatementTickets(statementTicketCandidates(ls), ticketIds);
+          if (!cancelled) setTickets(t);
+        } catch (e) {
+          if (!cancelled) setAhsError(e instanceof Error ? e.message : String(e));
+        }
+      } catch (e) {
+        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (!cancelled) setLinesLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId]);
+
+  const matches = useMemo(
+    () => (parts && tickets ? matchStatementLines(lines, parts, tickets.byNo, tickets.byId) : new Map<string, StatementLineMatch>()),
+    [lines, parts, tickets],
+  );
+  const ahsReady = !!(parts && tickets);
+  const totals = useMemo(() => statementTotals(lines), [lines]);
+  const notInAhs = useMemo(() => (ahsReady ? lines.filter((l) => !matches.get(statementLineKey(l))?.tickets.length) : []), [ahsReady, lines, matches]);
+  const notInAhsTotals = useMemo(() => statementTotals(notInAhs), [notInAhs]);
+  // Credits for returned parts: the Description is the RA # (Marcone's Return Authorization).
+  const returns = useMemo(() => {
+    const ls = lines.filter((l) => statementLineType(l) === "return");
+    const ras = new Set(ls.map((l) => l.description.trim()));
+    const onAhs = new Set(ls.filter((l) => matches.get(statementLineKey(l))?.parts.length).map((l) => l.description.trim()));
+    return { count: ls.length, amount: round2(ls.reduce((s, l) => s + l.openAmount, 0)), ras: ras.size, onAhs: onAhs.size };
+  }, [lines, matches]);
+
+  const branchOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const l of lines) set.add(branchOf(matches.get(statementLineKey(l))) || NO_BRANCH);
+    return [...set].sort((a, b) => (a === NO_BRANCH ? 1 : b === NO_BRANCH ? -1 : a.localeCompare(b)));
+  }, [lines, matches]);
+
+  const sectionLines = useMemo(() => lines.filter((l) => l.section === tab), [lines, tab]);
+  const shown = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const filtered = sectionLines.filter((l) => {
+      const m = matches.get(statementLineKey(l));
+      if (balanceOnly && round2(l.balanceDue) === 0) return false;
+      if (typeFilter && statementLineType(l) !== typeFilter) return false;
+      if (branch && (branchOf(m) || NO_BRANCH) !== branch) return false;
+      if (ahsFilter === "no-ticket" && (!ahsReady || m?.tickets.length)) return false;
+      if (ahsFilter === "no-part" && (!ahsReady || m?.parts.length)) return false;
+      if (!q) return true;
+      return [l.documentNo, l.description, mdy(l.docDate), ...(m?.tickets.map((t) => t.ticketNo) ?? []), ...(m?.parts.map((p) => p.partNo) ?? [])].some((v) => v.toLowerCase().includes(q));
+    });
+    if (!sort) return filtered;
+    const val = (l: StatementLine): string | number => {
+      const m = matches.get(statementLineKey(l));
+      if (sort.key === "ticket") return m?.tickets[0]?.ticketNo ?? "";
+      if (sort.key === "branch") return branchOf(m);
+      return l[sort.key];
+    };
+    return [...filtered].sort((a, b) => {
+      const va = val(a);
+      const vb = val(b);
+      const c = typeof va === "number" && typeof vb === "number" ? va - vb : String(va).localeCompare(String(vb), undefined, { numeric: true });
+      return c * sort.dir || a.lineNo - b.lineNo;
+    });
+  }, [sectionLines, matches, ahsReady, search, branch, balanceOnly, ahsFilter, typeFilter, sort]);
+  const shownTotals = useMemo(() => statementTotals(shown), [shown]);
+  const visibleRows = showAll ? shown : shown.slice(0, ROW_CAP);
+
+  const byBranch = useMemo(() => {
+    const m = new Map<string, { invoices: number; invoiceAmt: number; balanceDue: number; credits: number; creditAmt: number }>();
+    for (const l of lines) {
+      const b = branchOf(matches.get(statementLineKey(l))) || NO_BRANCH;
+      const g = m.get(b) ?? { invoices: 0, invoiceAmt: 0, balanceDue: 0, credits: 0, creditAmt: 0 };
+      if (l.section === "invoice") {
+        g.invoices++;
+        g.invoiceAmt += l.openAmount;
+        g.balanceDue += l.balanceDue;
+      } else {
+        g.credits++;
+        g.creditAmt += l.openAmount;
+      }
+      m.set(b, g);
+    }
+    return [...m.entries()].map(([b, g]) => ({ branch: b, ...g })).sort((a, b) => (a.branch === NO_BRANCH ? 1 : b.branch === NO_BRANCH ? -1 : b.invoiceAmt - a.invoiceAmt));
+  }, [lines, matches]);
+
+  const toggleSort = (key: SortKey) =>
+    setSort((s) => (s?.key === key ? (s.dir === 1 ? { key, dir: -1 } : null) : { key, dir: key === "amount" || key === "balanceDue" ? -1 : 1 }));
+
+  // ── Upload ──
+  const pickFile = async (file: File | undefined) => {
+    if (!file) return;
+    setUpload({ fileName: file.name, reading: true });
+    try {
+      const bytes = await file.arrayBuffer();
+      const { pdfTextRows } = await import("@/lib/pdfTextRows");
+      const rows = await pdfTextRows(bytes);
+      setUpload({ fileName: file.name, reading: false, parsed: parseMarconeStatement(rows) });
+    } catch (e) {
+      setUpload({ fileName: file.name, reading: false, error: e instanceof Error ? e.message : "Couldn't read that PDF." });
+    }
+  };
+
+  const saveUpload = async () => {
+    if (!upload?.parsed) return;
+    setSaving(true);
+    try {
+      const id = await saveStatement(upload.parsed, upload.fileName);
+      toast.success(`${statementMonthLabel(upload.parsed.statementMonth)} statement saved — ${plural(upload.parsed.lines.length, "line")}`);
+      setUpload(null);
+      setLinesFor("");
+      await load(id);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Save failed");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const remove = async () => {
+    if (!selected) return;
+    if (!confirm(`Delete the ${statementMonthLabel(selected.statementMonth)} statement (account ${selected.accountNo}, ${plural(selected.creditCount + selected.invoiceCount, "line")})? You can upload it again later.`)) return;
+    try {
+      await deleteStatement(selected.id);
+      toast.success("Statement deleted");
+      await load();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Delete failed");
+    }
+  };
+
+  const exportXlsx = async () => {
+    if (!selected) return;
+    const XLSX = await import("xlsx");
+    const wb = XLSX.utils.book_new();
+    const summary = [
+      ["Marcone", selected.title || `${statementMonthLabel(selected.statementMonth)} CUSTOMER STATEMENT`],
+      ["Account", selected.accountNo],
+      [`To Be Applied on ${mdy(selected.creditsApplyDate)}`, selected.creditsTotal],
+      [`Balance Due ${mdy(selected.balanceDueDate)}`, selected.balanceDue],
+      ["Open invoices", totals.invoiceOpen, `${totals.invoiceCount} invoices`],
+      ["Open credits & payments", totals.creditOpen, `${totals.creditCount} credits`],
+      ...(selected.aged ? [[], [`Aged Summary by ${mdy(selected.agedAsOf)}`], ["30 Day", "60 Day", "90 Day", "120 Day", "120+ Days"], [selected.aged.d30, selected.aged.d60, selected.aged.d90, selected.aged.d120, selected.aged.d120plus]] : []),
+    ];
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(summary), "Summary");
+    const sheet = (section: StatementSection) => {
+      const head = ["Date", "Document", "Description", "Type", "AHS Ticket", "Branch", "Due Date", section === "credit" ? "Credit Amt." : "Invoice Amt.", section === "credit" ? "Remaining Credit" : "Open", "Balance Due", "AHS part lines"];
+      const body = lines
+        .filter((l) => l.section === section)
+        .map((l) => {
+          const m = matches.get(statementLineKey(l));
+          return [mdy(l.docDate), l.documentNo, l.description, STATEMENT_LINE_TYPE_LABEL[statementLineType(l)], m?.tickets.map((t) => t.ticketNo).join(", ") ?? "", branchOf(m), mdy(l.dueDate), l.amount, l.openAmount, l.balanceDue, m?.parts.map((p) => p.partNo).join(", ") ?? ""];
+        });
+      const ws = XLSX.utils.aoa_to_sheet([head, ...body]);
+      ws["!cols"] = [10, 11, 22, 14, 16, 14, 10, 12, 14, 12, 24].map((wch) => ({ wch }));
+      return ws;
+    };
+    XLSX.utils.book_append_sheet(wb, sheet("credit"), "Open Credits & Payments");
+    XLSX.utils.book_append_sheet(wb, sheet("invoice"), "Open Invoices");
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([["Branch", "Invoices", "Open", "Balance Due", "Credits", "Credit Amt."], ...byBranch.map((b) => [b.branch, b.invoices, round2(b.invoiceAmt), round2(b.balanceDue), b.credits, round2(b.creditAmt)])]),
+      "By Branch",
+    );
+    XLSX.writeFile(wb, `marcone_statement_${selected.accountNo}_${selected.statementMonth.slice(0, 7)}.xlsx`);
+  };
+
+  const header = (
+    <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
+      <div>
+        <h1 className="text-lg font-bold">Marcone Statement</h1>
+        <p className="mt-0.5 text-[11px] text-slate-400">
+          Marcone&apos;s monthly customer statement — credits to be applied, balance due, aging, and every open credit and invoice tied to its AHS ticket. Upload the statement PDF to add a month.
+        </p>
+      </div>
+      {canAccess && !needsMigration && (
+        <div className="flex flex-wrap items-center gap-2">
+          <input ref={fileInput} type="file" accept="application/pdf,.pdf" className="hidden" onChange={(e) => { void pickFile(e.target.files?.[0]); e.target.value = ""; }} />
+          <button type="button" onClick={() => fileInput.current?.click()} className="inline-flex items-center gap-1.5 rounded-md border border-emerald-400/40 bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500">
+            <Upload className="h-3.5 w-3.5" /> Upload statement PDF
+          </button>
+          <button type="button" onClick={() => { setLinesFor(""); void load(); }} disabled={loading} className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50">
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} /> {loading ? "Loading…" : "Refresh"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+
+  const th = (key: SortKey, label: string, right = false) => (
+    <th className={`px-2 py-2 font-semibold text-slate-400 whitespace-nowrap ${right ? "text-right" : "text-left"}`}>
+      <button type="button" onClick={() => toggleSort(key)} className="hover:text-white">
+        {label}{sort?.key === key ? (sort.dir === 1 ? " ▲" : " ▼") : ""}
+      </button>
+    </th>
+  );
+
+  return (
+    <div className="min-h-screen flex flex-col bg-slate-950 text-white">
+      <main className="flex-1 max-w-[1700px] mx-auto w-full px-4 py-3">
+        <div className="flex items-center gap-3 mb-2">
+          <button type="button" onClick={goBack} className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-slate-800/70 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700">
+            <ChevronLeft className="h-3.5 w-3.5" /> {mod.label}
+          </button>
+        </div>
+        {header}
+
+        {!canAccess ? (
+          <div className="rounded-xl border border-white/10 bg-white/5 px-4 py-10 text-center text-sm text-slate-300">Marcone statements are for Claims, Accounting and Admin.</div>
+        ) : needsMigration ? (
+          <div className="rounded-xl border border-amber-400/40 bg-amber-500/10 px-4 py-6 text-sm text-amber-100">
+            <AlertTriangle className="mr-2 inline h-4 w-4" />
+            Marcone Statement needs migration <span className="font-mono">0508_distributor_statements.sql</span> — run it in the Supabase SQL Editor, then Refresh.
+          </div>
+        ) : loading && statements.length === 0 ? (
+          <div className="py-12"><BrandedLoader label="Loading statements…" /></div>
+        ) : statements.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-white/15 bg-white/5 px-4 py-12 text-center text-sm text-slate-300">
+            {error ? <p className="mb-2 text-xs text-rose-400">Error: {error}</p> : null}
+            No statements yet. Upload Marcone&apos;s monthly customer statement PDF to add the first month.
+          </div>
+        ) : (
+          <>
+            {error && <p className="mb-2 text-xs text-rose-400">Error: {error}</p>}
+
+            {/* Which statement */}
+            <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+              <select value={selectedId} onChange={(e) => setSelectedId(e.target.value)} aria-label="Statement" className="rounded-md border border-white/15 bg-slate-950 px-2 py-1.5 text-sm font-semibold text-white focus:outline-none focus:border-blue-500">
+                {statements.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {statementMonthLabel(s.statementMonth)} · account {s.accountNo}
+                  </option>
+                ))}
+              </select>
+              {selected && (
+                <span className="text-slate-400">
+                  Uploaded {selected.uploadedAt ? new Date(selected.uploadedAt).toLocaleString("en-US", { month: "numeric", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }) : ""}
+                  {selected.uploadedByName ? ` by ${selected.uploadedByName}` : ""}
+                  {selected.fileName ? ` · ${selected.fileName}` : ""}
+                </span>
+              )}
+              <div className="ml-auto flex items-center gap-2">
+                <button type="button" onClick={() => void exportXlsx()} disabled={!selected || linesFor !== selectedId} title="Download as Excel (Summary, Open Credits & Payments, Open Invoices, By Branch)" className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-slate-800/70 px-2.5 py-1 text-slate-200 hover:bg-slate-700 disabled:opacity-40">
+                  <Download className="h-3.5 w-3.5" /> Excel
+                </button>
+                <button type="button" onClick={() => void remove()} disabled={!selected} title="Delete this statement" className="rounded-md border border-white/15 bg-slate-800/70 p-1.5 text-rose-300 hover:bg-rose-500/20 disabled:opacity-40">
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {selected && (
+              <>
+                {/* The statement's header, as Marcone prints it */}
+                <div className="mb-3 grid grid-cols-2 gap-2 md:grid-cols-4 xl:grid-cols-7">
+                  <Card label="Account" value={selected.accountNo} sub={selected.title || `${statementMonthLabel(selected.statementMonth)} CUSTOMER STATEMENT`} />
+                  <Card label={`To be applied on ${mdy(selected.creditsApplyDate)}`} value={money(selected.creditsTotal)} sub={plural(selected.creditCount, "open credit")} tone="emerald" />
+                  <Card label={`Balance due ${mdy(selected.balanceDueDate)}`} value={money(selected.balanceDue)} sub="open invoices less the credits" tone="amber" strong />
+                  <Card label="Open invoices" value={money(selected.invoicesTotal)} sub={plural(selected.invoiceCount, "invoice")} />
+                  <Card
+                    label="Returned parts (RA credits)"
+                    value={money(returns.amount)}
+                    sub={`${plural(returns.count, "credit")} · ${plural(returns.ras, "RA")}${ahsReady ? ` · ${returns.onAhs} on AHS parts` : ""}`}
+                    tone="emerald"
+                    onClick={returns.count ? () => { setTab("credit"); setTypeFilter("return"); setAhsFilter(""); setBranch(""); setShowAll(false); } : undefined}
+                  />
+                  <Card
+                    label="No ticket in AHS"
+                    value={ahsReady ? plural(notInAhs.length, "line") : "…"}
+                    sub={ahsReady ? `${money(notInAhsTotals.invoiceOpen)} invoiced · ${money(notInAhsTotals.creditOpen)} credits` : "checking AHS…"}
+                    tone={notInAhs.length ? "rose" : undefined}
+                    onClick={ahsReady && notInAhs.length ? () => { setAhsFilter("no-ticket"); setBranch(""); setBalanceOnly(false); setTypeFilter(""); if (tab === "branch") setTab("invoice"); } : undefined}
+                  />
+                  {selected.aged ? (
+                    <div className="rounded-lg border border-white/10 bg-white/5 px-3 py-2">
+                      <p className="text-[10px] uppercase tracking-wide text-slate-400">Aged by {mdy(selected.agedAsOf)}</p>
+                      <table className="mt-1 w-full text-[11px] tabular-nums">
+                        <tbody>
+                          {([["30 day", selected.aged.d30], ["60 day", selected.aged.d60], ["90 day", selected.aged.d90], ["120 day", selected.aged.d120], ["120+", selected.aged.d120plus]] as const).map(([k, v]) => (
+                            <tr key={k} className={round2(v) === 0 ? "text-slate-500" : "text-slate-200"}>
+                              <td>{k}</td>
+                              <td className="text-right">{money(v)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <Card label="Aged summary" value="—" sub="not on this statement" />
+                  )}
+                </div>
+
+                {ahsError && <p className="mb-2 text-xs text-amber-300">Couldn&apos;t check AHS tickets / parts: {ahsError}</p>}
+
+                <section className="rounded-xl border border-white/10 bg-white/5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
+                    <div className="inline-flex overflow-hidden rounded-md border border-white/15 text-xs">
+                      {([
+                        ["invoice", `Open Invoices (${totals.invoiceCount.toLocaleString()})`],
+                        ["credit", `Open Credits & Payments (${totals.creditCount.toLocaleString()})`],
+                        ["branch", "By Branch"],
+                      ] as const).map(([k, label]) => (
+                        <button key={k} type="button" onClick={() => { setTab(k); setShowAll(false); setTypeFilter(""); if (k !== "invoice") setBalanceOnly(false); }} className={`px-3 py-1.5 font-semibold ${tab === k ? "bg-blue-600 text-white" : "text-slate-300 hover:bg-white/5"}`}>
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    {tab !== "branch" && (
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <select value={branch} onChange={(e) => setBranch(e.target.value)} aria-label="Branch" className="rounded-md border border-white/15 bg-slate-950 px-2 py-1 text-white focus:outline-none focus:border-blue-500">
+                          <option value="">All branches</option>
+                          {branchOptions.map((b) => <option key={b} value={b}>{b}</option>)}
+                        </select>
+                        <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value as StatementLineType | "")} aria-label="Type" className="rounded-md border border-white/15 bg-slate-950 px-2 py-1 text-white focus:outline-none focus:border-blue-500">
+                          <option value="">All types</option>
+                          {(tab === "credit" ? (["return", "po-credit"] as const) : (["po-invoice", "return-label"] as const)).map((t) => (
+                            <option key={t} value={t}>{STATEMENT_LINE_TYPE_LABEL[t]}</option>
+                          ))}
+                        </select>
+                        <select value={ahsFilter} onChange={(e) => setAhsFilter(e.target.value as AhsFilter)} aria-label="AHS" disabled={!ahsReady} className="rounded-md border border-white/15 bg-slate-950 px-2 py-1 text-white focus:outline-none focus:border-blue-500 disabled:opacity-50">
+                          <option value="">All lines</option>
+                          <option value="no-ticket">No ticket in AHS</option>
+                          <option value="no-part">{tab === "credit" ? "Credit # not on an AHS part" : "Invoice # not on an AHS part"}</option>
+                        </select>
+                        {tab === "invoice" && (
+                          <label className="inline-flex items-center gap-1.5 text-slate-300">
+                            <input type="checkbox" checked={balanceOnly} onChange={(e) => setBalanceOnly(e.target.checked)} className="accent-blue-500" /> Balance due only
+                          </label>
+                        )}
+                        <input type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="document, PO #, ticket, part #…" className="w-56 rounded-md border border-white/15 bg-slate-950 px-2 py-1 text-white focus:outline-none focus:border-blue-500" />
+                      </div>
+                    )}
+                  </div>
+
+                  {linesLoading && linesFor !== selectedId ? (
+                    <div className="py-10"><BrandedLoader label="Loading statement lines…" /></div>
+                  ) : tab === "branch" ? (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-xs">
+                        <thead>
+                          <tr className="border-b border-white/10 bg-white/5 text-slate-400">
+                            <th className="px-3 py-2 text-left font-semibold">Branch</th>
+                            <th className="px-3 py-2 text-right font-semibold">Invoices</th>
+                            <th className="px-3 py-2 text-right font-semibold">Open</th>
+                            <th className="px-3 py-2 text-right font-semibold">Balance Due</th>
+                            <th className="px-3 py-2 text-right font-semibold">Credits</th>
+                            <th className="px-3 py-2 text-right font-semibold">Credit Amt.</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {byBranch.map((b) => (
+                            <tr key={b.branch} onClick={() => { setBranch(b.branch); setTab("invoice"); }} className="cursor-pointer border-b border-white/5 text-slate-200 hover:bg-white/5" title={`Show ${b.branch}'s lines`}>
+                              <td className={`px-3 py-1.5 ${b.branch === NO_BRANCH ? "text-slate-400 italic" : "font-medium"}`}>{b.branch}</td>
+                              <td className="px-3 py-1.5 text-right tabular-nums">{b.invoices || ""}</td>
+                              <td className="px-3 py-1.5 text-right tabular-nums">{b.invoices ? money(b.invoiceAmt) : ""}</td>
+                              <td className={`px-3 py-1.5 text-right tabular-nums ${round2(b.balanceDue) ? "text-amber-300" : "text-slate-500"}`}>{b.invoices ? money(b.balanceDue) : ""}</td>
+                              <td className="px-3 py-1.5 text-right tabular-nums">{b.credits || ""}</td>
+                              <td className="px-3 py-1.5 text-right tabular-nums text-emerald-300">{b.credits ? money(b.creditAmt) : ""}</td>
+                            </tr>
+                          ))}
+                          <tr className="border-t border-white/15 bg-white/5 font-semibold text-white">
+                            <td className="px-3 py-1.5">Total</td>
+                            <td className="px-3 py-1.5 text-right tabular-nums">{totals.invoiceCount.toLocaleString()}</td>
+                            <td className="px-3 py-1.5 text-right tabular-nums">{money(totals.invoiceOpen)}</td>
+                            <td className="px-3 py-1.5 text-right tabular-nums text-amber-300">{money(totals.balanceDue)}</td>
+                            <td className="px-3 py-1.5 text-right tabular-nums">{totals.creditCount.toLocaleString()}</td>
+                            <td className="px-3 py-1.5 text-right tabular-nums text-emerald-300">{money(totals.creditOpen)}</td>
+                          </tr>
+                        </tbody>
+                      </table>
+                      <p className="border-t border-white/10 px-3 py-1.5 text-[11px] text-slate-400">
+                        Branch is the AHS ticket&apos;s branch, else the branch code on the PO # ({NO_BRANCH}: RA credits and lines with neither). Click a branch to see its lines.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-xs">
+                        <thead>
+                          <tr className="border-b border-white/10 bg-white/5">
+                            {th("docDate", "Date")}
+                            {th("documentNo", "Document")}
+                            {th("description", "Description")}
+                            <th className="px-2 py-2 text-left font-semibold text-slate-400 whitespace-nowrap">Type</th>
+                            {th("ticket", "AHS Ticket")}
+                            {th("branch", "Branch")}
+                            {th("dueDate", "Due Date")}
+                            {th("amount", tab === "credit" ? "Credit Amt." : "Invoice Amt.", true)}
+                            <th className="px-2 py-2 text-right font-semibold text-slate-400 whitespace-nowrap">{tab === "credit" ? "Remaining Credit" : "Open"}</th>
+                            {th("balanceDue", "Balance Due", true)}
+                            <th className="px-2 py-2 text-left font-semibold text-slate-400 whitespace-nowrap">AHS part lines</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {shown.length === 0 ? (
+                            <tr>
+                              <td colSpan={11} className="px-4 py-10 text-center text-slate-400">No lines match these filters.</td>
+                            </tr>
+                          ) : (
+                            visibleRows.map((l, i) => {
+                              const m = matches.get(statementLineKey(l));
+                              return (
+                                <tr key={statementLineKey(l)} className={`border-b border-white/5 hover:bg-white/5 ${i % 2 ? "bg-white/[0.02]" : ""}`}>
+                                  <td className="px-2 py-1 tabular-nums text-slate-300">{mdy(l.docDate)}</td>
+                                  <td className="px-2 py-1 font-mono text-slate-200">{l.documentNo}</td>
+                                  <td className="px-2 py-1 font-mono text-slate-200">{l.description}</td>
+                                  <td className="px-2 py-1"><TypeChip type={statementLineType(l)} /></td>
+                                  <td className="px-2 py-1"><TicketCell line={l} match={m} ready={ahsReady} /></td>
+                                  <td className="px-2 py-1 text-slate-300">{branchOf(m)}</td>
+                                  <td className="px-2 py-1 tabular-nums text-slate-300">{mdy(l.dueDate)}</td>
+                                  <td className={`px-2 py-1 text-right tabular-nums ${l.amount < 0 ? "text-emerald-300" : "text-slate-200"}`}>{money(l.amount)}</td>
+                                  <td className="px-2 py-1 text-right tabular-nums text-slate-300">{money(l.openAmount)}</td>
+                                  <td className={`px-2 py-1 text-right tabular-nums ${round2(l.balanceDue) ? "font-semibold text-amber-300" : "text-slate-500"}`}>{money(l.balanceDue)}</td>
+                                  <td className="px-2 py-1"><PartsCell match={m} ready={ahsReady} section={l.section} /></td>
+                                </tr>
+                              );
+                            })
+                          )}
+                        </tbody>
+                        {shown.length > 0 && (
+                          <tfoot>
+                            <tr className="border-t border-white/15 bg-white/5 font-semibold text-white">
+                              <td colSpan={7} className="px-2 py-1.5">
+                                {shown.length === sectionLines.length ? "Total" : `Total of ${plural(shown.length, "line")} shown`}
+                              </td>
+                              <td className="px-2 py-1.5 text-right tabular-nums">{money(tab === "credit" ? shownTotals.credits : shownTotals.invoices)}</td>
+                              <td className="px-2 py-1.5 text-right tabular-nums">{money(tab === "credit" ? shownTotals.creditOpen : shownTotals.invoiceOpen)}</td>
+                              <td className="px-2 py-1.5 text-right tabular-nums text-amber-300">{money(shownTotals.balanceDue)}</td>
+                              <td />
+                            </tr>
+                          </tfoot>
+                        )}
+                      </table>
+                      {shown.length > visibleRows.length && (
+                        <div className="border-t border-white/10 px-3 py-2 text-center">
+                          <button type="button" onClick={() => setShowAll(true)} className="rounded-md border border-white/15 bg-slate-800/70 px-3 py-1 text-xs text-slate-200 hover:bg-slate-700">
+                            Show all {shown.length.toLocaleString()} lines (showing {visibleRows.length.toLocaleString()})
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </section>
+              </>
+            )}
+          </>
+        )}
+      </main>
+
+      {upload && (
+        <UploadModal
+          upload={upload}
+          existing={upload.parsed ? statements.find((s) => s.accountNo === upload.parsed!.accountNo && s.statementMonth === upload.parsed!.statementMonth) ?? null : null}
+          saving={saving}
+          onPickAgain={() => fileInput.current?.click()}
+          onClose={() => !saving && setUpload(null)}
+          onSave={() => void saveUpload()}
+        />
+      )}
+    </div>
+  );
+}
+
+function Card({ label, value, sub, tone, strong, onClick }: { label: string; value: string; sub?: string; tone?: "emerald" | "amber" | "rose"; strong?: boolean; onClick?: () => void }) {
+  const color = tone === "emerald" ? "text-emerald-300" : tone === "amber" ? "text-amber-300" : tone === "rose" ? "text-rose-300" : "text-white";
+  const Tag = onClick ? "button" : "div";
+  return (
+    <Tag
+      {...(onClick ? { type: "button" as const, onClick, title: "Show these lines" } : {})}
+      className={`rounded-lg border px-3 py-2 text-left ${strong ? "border-amber-400/40 bg-amber-500/10" : "border-white/10 bg-white/5"} ${onClick ? "hover:bg-white/10" : ""}`}
+    >
+      <p className="text-[10px] uppercase tracking-wide text-slate-400">{label}</p>
+      <p className={`mt-0.5 text-lg font-bold tabular-nums ${color}`}>{value}</p>
+      {sub && <p className="text-[11px] text-slate-400">{sub}</p>}
+    </Tag>
+  );
+}
+
+const TYPE_TONE: Record<StatementLineType, string> = {
+  return: "border-emerald-400/30 bg-emerald-500/10 text-emerald-200",
+  "po-credit": "border-sky-400/30 bg-sky-500/10 text-sky-200",
+  "return-label": "border-amber-400/30 bg-amber-500/10 text-amber-200",
+  "po-invoice": "border-white/10 bg-white/5 text-slate-300",
+};
+const TYPE_TITLE: Record<StatementLineType, string> = {
+  return: "Credit for a returned part — the Description is Marcone's RA # (Return Authorization)",
+  "po-credit": "Credit with our PO # as the Description",
+  "return-label": "Return label charge for an RA (REA#)",
+  "po-invoice": "Invoice with our PO # as the Description",
+};
+
+function TypeChip({ type }: { type: StatementLineType }) {
+  return <span className={`whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[10px] ${TYPE_TONE[type]}`} title={TYPE_TITLE[type]}>{STATEMENT_LINE_TYPE_LABEL[type]}</span>;
+}
+
+function TicketCell({ line, match, ready }: { line: StatementLine; match: StatementLineMatch | undefined; ready: boolean }) {
+  if (!ready) return <span className="text-slate-600">…</span>;
+  const ts = match?.tickets ?? [];
+  if (ts.length) {
+    return (
+      <span className="inline-flex flex-wrap gap-x-1.5">
+        {ts.slice(0, 2).map((t) => (
+          <Link key={t.id} to="/ticket/$ticketNo" params={{ ticketNo: t.ticketNo }} className="font-mono text-blue-400 hover:underline" title={[t.status, t.location].filter(Boolean).join(" · ")}>
+            {t.ticketNo}
+          </Link>
+        ))}
+        {ts.length > 2 && <span className="text-slate-400" title={ts.slice(2).map((t) => t.ticketNo).join(", ")}>+{ts.length - 2}</span>}
+      </span>
+    );
+  }
+  const po = statementPo(line.description);
+  if (po.ticketCandidates.length) return <span className="font-mono text-rose-300/80" title="No ticket with this # in AHS">{po.ticketCandidates[0]} ✕</span>;
+  const ra = statementRaNo(line.description);
+  if (ra) return <span className="text-slate-500" title="Marcone Return Authorization # — no AHS part line has it, so the returned part isn't tied to a ticket">RA {ra}</span>;
+  return <span className="text-slate-600">—</span>;
+}
+
+function PartsCell({ match, ready, section }: { match: StatementLineMatch | undefined; ready: boolean; section: StatementSection }) {
+  if (!ready) return null;
+  const ps = match?.parts ?? [];
+  if (!ps.length) return <span className="text-slate-600" title={section === "credit" ? "No AHS part line has this Credit # or RA #" : "No AHS part line has this invoice #"}>—</span>;
+  const what = match?.partVia === "invoice" ? "invoice #" : match?.partVia === "credit" ? "Credit #" : "RA #";
+  return (
+    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-200" title={`This ${what} is on: ${ps.map((p) => `${p.partNo}${p.status ? ` (${p.status})` : ""}`).join(", ")}`}>
+      <CheckCircle2 className="h-3 w-3" />
+      {ps.length === 1 ? ps[0].partNo : `${ps.length} parts`}
+    </span>
+  );
+}
+
+function UploadModal({
+  upload,
+  existing,
+  saving,
+  onPickAgain,
+  onClose,
+  onSave,
+}: {
+  upload: { fileName: string; reading: boolean; parsed?: ParsedStatement; error?: string };
+  existing: SavedStatement | null;
+  saving: boolean;
+  onPickAgain: () => void;
+  onClose: () => void;
+  onSave: () => void;
+}) {
+  const p = upload.parsed;
+  const checks = p ? statementChecks(p) : [];
+  const failed = checks.filter((c) => !c.ok).length;
+  const t = p ? statementTotals(p.lines) : null;
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
+      <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-xl border border-white/15 bg-slate-900 p-4 text-sm text-white shadow-2xl" onClick={(e) => e.stopPropagation()}>
+        <div className="mb-3 flex items-start justify-between gap-2">
+          <div>
+            <h2 className="text-base font-bold">Upload Marcone statement</h2>
+            <p className="text-[11px] text-slate-400">{upload.fileName}</p>
+          </div>
+          <button type="button" onClick={onClose} disabled={saving} aria-label="Close" className="rounded-md p-1 text-slate-400 hover:bg-white/10 hover:text-white"><X className="h-4 w-4" /></button>
+        </div>
+
+        {upload.reading ? (
+          <p className="flex items-center gap-2 py-6 text-slate-300"><Loader2 className="h-4 w-4 animate-spin" /> Reading the PDF…</p>
+        ) : upload.error || !p || !t ? (
+          <div className="rounded-lg border border-rose-400/40 bg-rose-500/10 px-3 py-3 text-rose-100">
+            <XCircle className="mr-1.5 inline h-4 w-4" /> {upload.error ?? "Couldn't read that PDF."}
+            <p className="mt-1 text-[11px] text-rose-200/80">Upload the statement PDF as Marcone sends it (the &quot;CUSTOMER STATEMENT&quot; with Open Credits &amp; Payments and Open Invoices).</p>
+          </div>
+        ) : (
+          <>
+            <dl className="mb-3 grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
+              <dt className="text-slate-400">Statement</dt>
+              <dd className="font-semibold">{statementMonthLabel(p.statementMonth)} · account {p.accountNo || "?"}</dd>
+              <dt className="text-slate-400">To be applied on {mdy(p.creditsApplyDate)}</dt>
+              <dd className="tabular-nums text-emerald-300">{money(p.creditsTotal)}</dd>
+              <dt className="text-slate-400">Balance due {mdy(p.balanceDueDate)}</dt>
+              <dd className="tabular-nums font-semibold text-amber-300">{money(p.balanceDue)}</dd>
+              <dt className="text-slate-400">Lines read</dt>
+              <dd>{plural(t.creditCount, "credit")} · {plural(t.invoiceCount, "invoice")}</dd>
+            </dl>
+            <ul className="mb-3 space-y-1 rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-xs">
+              {checks.map((c) => (
+                <li key={c.label} className="flex items-start gap-1.5">
+                  {c.ok ? <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" /> : <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />}
+                  <span>
+                    {c.label} <span className={c.ok ? "text-slate-400" : "text-amber-200"}>— {c.detail}</span>
+                  </span>
+                </li>
+              ))}
+            </ul>
+            {p.skipped.length > 0 && (
+              <details className="mb-3 text-[11px] text-amber-200">
+                <summary className="cursor-pointer">Rows not read ({p.skipped.length})</summary>
+                <ul className="mt-1 max-h-32 overflow-y-auto font-mono text-slate-300">{p.skipped.map((s, i) => <li key={i}>{s}</li>)}</ul>
+              </details>
+            )}
+            {existing && (
+              <p className="mb-3 rounded-md border border-amber-400/30 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-100">
+                Replaces the {statementMonthLabel(existing.statementMonth)} statement for account {existing.accountNo}
+                {existing.uploadedByName ? ` uploaded by ${existing.uploadedByName}` : ""}.
+              </p>
+            )}
+            {failed > 0 && <p className="mb-3 text-xs text-amber-200">Some totals don&apos;t match — check the PDF is the whole statement before saving.</p>}
+          </>
+        )}
+
+        <div className="flex justify-end gap-2">
+          {!upload.reading && (upload.error || !p) && (
+            <button type="button" onClick={onPickAgain} className="rounded-md border border-white/15 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700">Pick another PDF</button>
+          )}
+          <button type="button" onClick={onClose} disabled={saving} className="rounded-md border border-white/15 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700">Cancel</button>
+          {p && !upload.error && (
+            <button type="button" onClick={onSave} disabled={saving} className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50 ${failed ? "bg-amber-600 hover:bg-amber-500" : "bg-emerald-600 hover:bg-emerald-500"}`}>
+              {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              {saving ? "Saving…" : failed ? "Save anyway" : existing ? "Replace statement" : "Save statement"}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

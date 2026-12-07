@@ -1326,6 +1326,14 @@ const claimsMod: ModuleDef = {
       seed: () => ({}),
     },
     {
+      slug: "marcone-statement",
+      title: "Marcone Statement",
+      description: "Marcone's monthly customer statement — credits to be applied, balance due, aging, and every open credit and invoice tied to its AHS ticket. Upload the statement PDF to add a month.",
+      custom: "marcone-statement" as any,
+      fields: [],
+      seed: () => ({}),
+    },
+    {
       slug: "oow-monthly-report",
       title: "OOW Monthly Report",
       description: "Out-of-warranty payments by month — DX, labor, parts, mileage and tax — with each month's income by state, branch and payment method.",
