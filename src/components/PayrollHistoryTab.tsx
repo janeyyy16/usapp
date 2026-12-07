@@ -884,7 +884,32 @@ function PersonHistory({
     });
   }, [personId, emp, lineItems, runByPeriod, marks, breakdowns, taxLines]);
   const hiddenRangeCount = periods.filter((p) => !isPayPeriod(p.key)).length;
-  const visible = showAllRanges ? periods : periods.filter((p) => isPayPeriod(p.key));
+  const ranged = showAllRanges ? periods : periods.filter((p) => isPayPeriod(p.key));
+
+  // Year-to-date: a period counts toward the year its end date falls in.
+  // Defaults to this year when they have pay in it, else their latest year.
+  const [yearPick, setYearPick] = useState<string | null>(null);
+  useEffect(() => setYearPick(null), [personId]);
+  const years = useMemo(() => [...new Set(ranged.map((p) => p.end.slice(0, 4)))].sort((a, b) => b.localeCompare(a)), [ranged]);
+  const thisYear = String(new Date().getFullYear());
+  const year = yearPick && (yearPick === "all" || years.includes(yearPick)) ? yearPick : years.includes(thisYear) ? thisYear : years[0] ?? "all";
+  const isYtd = year !== "all";
+  const visible = isYtd ? ranged.filter((p) => p.end.startsWith(year)) : ranged;
+  // Running YTD as of each period (oldest → newest within the year).
+  const ytdByKey = useMemo(() => {
+    const out = new Map<string, { gross: number; taxes: number; deductions: number; reimbursements: number; net: number }>();
+    if (!isYtd) return out;
+    const run = { gross: 0, taxes: 0, deductions: 0, reimbursements: 0, net: 0 };
+    for (const p of [...visible].sort((a, b) => a.end.localeCompare(b.end) || a.start.localeCompare(b.start))) {
+      run.gross += p.row.grossPay ?? 0;
+      run.taxes += p.split.taxes;
+      run.deductions += p.split.deductions;
+      run.reimbursements += p.split.reimbursements;
+      run.net += p.row.totalPay ?? 0;
+      out.set(p.key, { ...run });
+    }
+    return out;
+  }, [visible, isYtd]);
 
   const totals = useMemo(() => {
     const t = { gross: 0, net: 0, taxes: 0, deductions: 0, reimbursements: 0, regHours: 0, otHours: 0 };
@@ -909,9 +934,12 @@ function PersonHistory({
       const ExcelJS = excelModule.default ?? excelModule;
       const wb = new ExcelJS.Workbook();
       const ws = wb.addWorksheet("Payroll History");
-      ws.addRow([`Payroll History · ${emp.full_name}${emp.roleLabel ? ` · ${emp.roleLabel}` : ""}${emp.assigned_branch ? ` · ${emp.assigned_branch}` : ""}`]).font = { bold: true, size: 13 };
+      ws.addRow([`Payroll History · ${emp.full_name}${emp.roleLabel ? ` · ${emp.roleLabel}` : ""}${emp.assigned_branch ? ` · ${emp.assigned_branch}` : ""}${isYtd ? ` · ${year} YTD` : ""}`]).font = { bold: true, size: 13 };
       ws.addRow([]);
-      const header = ws.addRow(["Period start", "Period end", "Reviewed", "Regular hrs", "OT hrs", "Gross Pay", "Taxes", "Deductions", "Reimbursements", "Total Pay", "Paid", "In saved run"]);
+      const header = ws.addRow([
+        "Period start", "Period end", "Reviewed", "Regular hrs", "OT hrs", "Gross Pay", "Taxes", "Deductions", "Reimbursements", "Total Pay", "Paid", "In saved run",
+        ...(isYtd ? ["YTD Gross Pay", "YTD Taxes", "YTD Deductions", "YTD Reimbursements", "YTD Total Pay"] : []),
+      ]);
       header.font = { bold: true, color: { argb: "FFFFFFFF" } };
       header.eachCell((c) => { c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF1E3A5F" } }; });
       const first = ws.rowCount + 1;
@@ -925,21 +953,25 @@ function PersonHistory({
           p.row.grossPay ?? 0, p.split.taxes, p.split.deductions, p.split.reimbursements, p.row.totalPay ?? 0,
           li ? (li.paid ? `Yes${li.paid_at ? ` ${fmtStamp(li.paid_at)}` : ""}` : "No") : "",
           li ? "Yes" : "No",
+          ...(() => {
+            const y = ytdByKey.get(p.key);
+            return y ? [y.gross, y.taxes, y.deductions, y.reimbursements, y.net] : [];
+          })(),
         ]);
       }
       const last = ws.rowCount;
-      const total = ws.addRow(["TOTAL", `${visible.length} periods`]);
+      const total = ws.addRow([isYtd ? `${year} YTD` : "TOTAL", `${visible.length} periods`]);
       for (const col of ["D", "E", "F", "G", "H", "I", "J"]) total.getCell(col).value = { formula: `SUM(${col}${first}:${col}${last})` };
       total.font = { bold: true };
       for (const col of [4, 5]) ws.getColumn(col).numFmt = "0.00";
-      for (const col of [6, 7, 8, 9, 10]) ws.getColumn(col).numFmt = '"$"#,##0.00;[Red]-"$"#,##0.00';
-      [13, 13, 14, 12, 10, 14, 12, 14, 16, 14, 16, 12].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
+      for (const col of [6, 7, 8, 9, 10, 13, 14, 15, 16, 17]) ws.getColumn(col).numFmt = '"$"#,##0.00;[Red]-"$"#,##0.00';
+      [13, 13, 14, 12, 10, 14, 12, 14, 16, 14, 16, 12, 15, 13, 15, 18, 15].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
       ws.views = [{ state: "frozen", ySplit: 3 }];
       const buffer = await wb.xlsx.writeBuffer();
       const url = URL.createObjectURL(new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }));
       const link = document.createElement("a");
       link.href = url;
-      link.download = `payroll_history_${(emp.full_name || "employee").replace(/[^\w]+/g, "_")}.xlsx`;
+      link.download = `payroll_history_${(emp.full_name || "employee").replace(/[^\w]+/g, "_")}${isYtd ? `_${year}` : ""}.xlsx`;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -1082,12 +1114,12 @@ function PersonHistory({
 
       <div className="grid grid-cols-2 gap-px border-b border-white/10 bg-white/10 sm:grid-cols-3 lg:grid-cols-6">
         {[
-          { label: "Periods", text: String(visible.length), tone: "text-white", hint: "Pay periods with a pay record for this person." },
-          { label: "Total Gross Pay", value: totals.gross, tone: "text-white", hint: "For technicians this already includes their reimbursements and deductions." },
-          { label: "Total Taxes", value: totals.taxes, tone: "text-red-300", hint: "Tax lines (MCWH, SSWH, FITW, SITW, …) taken off gross." },
-          { label: "Total Deductions", value: totals.deductions, tone: "text-red-300", hint: "Payroll deductions, custom-line deductions and pre-tax insurance." },
-          { label: "Total Reimbursements", value: totals.reimbursements, tone: "text-violet-300", hint: "Mileage and other reimbursements." },
-          { label: "Total Net Pay", value: totals.net, tone: "text-green-300", hint: "Total Pay across the periods shown." },
+          { label: isYtd ? `Periods in ${year}` : "Periods", text: String(visible.length), tone: "text-white", hint: isYtd ? `Pay periods ending in ${year}.` : "Pay periods with a pay record for this person." },
+          { label: isYtd ? "YTD Gross Pay" : "Total Gross Pay", value: totals.gross, tone: "text-white", hint: "For technicians this already includes their reimbursements and deductions." },
+          { label: isYtd ? "YTD Taxes" : "Total Taxes", value: totals.taxes, tone: "text-red-300", hint: "Tax lines (MCWH, SSWH, FITW, SITW, …) taken off gross." },
+          { label: isYtd ? "YTD Deductions" : "Total Deductions", value: totals.deductions, tone: "text-red-300", hint: "Payroll deductions, custom-line deductions and pre-tax insurance." },
+          { label: isYtd ? "YTD Reimbursements" : "Total Reimbursements", value: totals.reimbursements, tone: "text-violet-300", hint: "Mileage and other reimbursements." },
+          { label: isYtd ? "YTD Net Pay" : "Total Net Pay", value: totals.net, tone: "text-green-300", hint: isYtd ? `Total Pay of the pay periods ending in ${year} (year-to-date).` : "Total Pay across the periods shown." },
         ].map((s) => (
           <div key={s.label} className="bg-slate-900/80 px-4 py-2.5" title={s.hint}>
             <div className="text-[10px] uppercase tracking-wide text-slate-400">{s.label}</div>
@@ -1101,6 +1133,19 @@ function PersonHistory({
           Employee
           <PersonPicker people={people} value={personId} onChange={onPersonChange} />
         </div>
+        {years.length > 0 && (
+          <label className="flex flex-col gap-1 text-[10px] uppercase tracking-wide text-slate-400" title="Year-to-date: a pay period counts toward the year its end date falls in">
+            Year (YTD)
+            <select
+              value={year}
+              onChange={(e) => setYearPick(e.target.value)}
+              className="rounded-lg border border-white/10 bg-slate-800 px-3 py-1.5 text-sm normal-case tracking-normal text-white outline-none"
+            >
+              {years.map((y) => <option key={y} value={y}>{y}</option>)}
+              <option value="all">All years</option>
+            </select>
+          </label>
+        )}
         {hiddenRangeCount > 0 && (
           <label className="flex items-center gap-1.5 pb-2 text-xs text-slate-400 cursor-pointer" title="Ranges that aren't a Sunday–Saturday two-week pay period, e.g. dates picked for a one-off check">
             <input type="checkbox" checked={showAllRanges} onChange={(e) => setShowAllRanges(e.target.checked)} />
@@ -1151,6 +1196,8 @@ function PersonHistory({
               const regH = p.review?.regularHours ?? li?.hours_worked ?? null;
               const otH = p.review?.otHours ?? li?.overtime_hours ?? null;
               const note = notes.get(p.key) ?? null;
+              const ytd = ytdByKey.get(p.key);
+              const ytdLine = (n: number | undefined) => (ytd && n != null ? <div className="text-[10px] font-normal text-slate-500 tabular-nums" title={`Year-to-date ${year}, through this period`}>YTD {money(n)}</div> : null);
               return (
                 <Fragment key={p.key}>
                   <tr className="border-b border-white/5 hover:bg-white/5 cursor-pointer" onClick={() => toggle(p.key)}>
@@ -1164,11 +1211,11 @@ function PersonHistory({
                     </td>
                     <td className="px-3 py-2.5 text-right tabular-nums text-slate-300">{regH != null ? hrs(regH) : "—"}</td>
                     <td className="px-3 py-2.5 text-right tabular-nums text-slate-300">{otH != null && otH > 0 ? hrs(otH) : <span className="text-slate-600">—</span>}</td>
-                    <td className="px-3 py-2.5 text-right text-slate-300">{p.row.grossPay != null ? money(p.row.grossPay) : "—"}</td>
-                    <td className="px-3 py-2.5 text-right tabular-nums">{cell(p.split.taxes, "text-red-300")}</td>
-                    <td className="px-3 py-2.5 text-right tabular-nums">{cell(p.split.deductions, "text-red-300")}</td>
-                    <td className="px-3 py-2.5 text-right tabular-nums">{cell(p.split.reimbursements, "text-violet-300")}</td>
-                    <td className="px-3 py-2.5 text-right font-semibold text-green-300">{p.row.totalPay != null ? money(p.row.totalPay) : <span className="text-slate-500 font-normal">—</span>}</td>
+                    <td className="px-3 py-2.5 text-right text-slate-300">{p.row.grossPay != null ? money(p.row.grossPay) : "—"}{ytdLine(ytd?.gross)}</td>
+                    <td className="px-3 py-2.5 text-right tabular-nums">{cell(p.split.taxes, "text-red-300")}{ytdLine(ytd?.taxes)}</td>
+                    <td className="px-3 py-2.5 text-right tabular-nums">{cell(p.split.deductions, "text-red-300")}{ytdLine(ytd?.deductions)}</td>
+                    <td className="px-3 py-2.5 text-right tabular-nums">{cell(p.split.reimbursements, "text-violet-300")}{ytdLine(ytd?.reimbursements)}</td>
+                    <td className="px-3 py-2.5 text-right font-semibold text-green-300">{p.row.totalPay != null ? money(p.row.totalPay) : <span className="text-slate-500 font-normal">—</span>}{ytdLine(ytd?.net)}</td>
                     <td className="px-3 py-2.5 text-xs whitespace-nowrap">
                       {li ? (li.paid ? <span className="text-green-300">Paid{li.paid_at ? ` ${fmtStamp(li.paid_at)}` : ""}</span> : <span className="text-slate-500">Not paid</span>) : <span className="text-slate-600">—</span>}
                     </td>
@@ -1213,11 +1260,11 @@ function PersonHistory({
               );
             })}
           </tbody>
-          {visible.length > 1 && (
+          {(visible.length > 1 || (isYtd && visible.length > 0)) && (
             <tfoot>
               <tr className="border-t border-white/15 bg-slate-900/80 font-semibold">
                 <td />
-                <td className="px-3 py-2.5 text-xs uppercase text-slate-400">Total · {visible.length} periods</td>
+                <td className="px-3 py-2.5 text-xs uppercase text-slate-400">{isYtd ? `${year} YTD` : "Total"} · {visible.length} {visible.length === 1 ? "period" : "periods"}</td>
                 <td />
                 <td className="px-3 py-2.5 text-right tabular-nums text-slate-200">{hrs(totals.regHours)}</td>
                 <td className="px-3 py-2.5 text-right tabular-nums text-slate-200">{hrs(totals.otHours)}</td>
