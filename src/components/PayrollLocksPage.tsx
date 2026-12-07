@@ -11,6 +11,9 @@
  * reopen can be limited to some areas (Taxes, Timecard, …), to the staff
  * who may edit, and to the employees whose payroll is opened. Every change
  * is kept in the History below.
+ *
+ * The last row, "Before 09/13/2026 (pre-AHS)", is one lock for everything
+ * dated before AHS payroll began — off-cycle ranges like 08/27 – 09/12 too.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
@@ -21,7 +24,7 @@ import { useAuth } from "@/lib/auth";
 import { getCompanyUsers, getMyProfileAndCompanyIds, type ProfileRow } from "@/lib/supabase/users";
 import { addDaysISO } from "@/lib/localDate";
 import { ROLE_LABELS } from "@/lib/roleLabels";
-import { listPayPeriods, payPeriodContaining, type PayPeriod } from "@/lib/payPeriods";
+import { formatLockPeriod, isPreAhsPeriod, listPayPeriods, payPeriodContaining, PRE_AHS_PERIOD, type PayPeriod } from "@/lib/payPeriods";
 import {
   centralLocalToISO,
   deletePayrollPeriodLock,
@@ -46,6 +49,8 @@ import {
 } from "@/lib/supabase/payrollPeriodLocks";
 
 const fmtDay = (iso: string) => `${iso.slice(5, 7)}/${iso.slice(8, 10)}/${iso.slice(0, 4)}`;
+/** "09/13/2026 – 09/26/2026", or "Before 09/13/2026 (pre-AHS)". */
+const periodText = (start: string, end: string) => formatLockPeriod(start, end, fmtDay);
 const ACTION_LABEL: Record<PayrollPeriodLockHistory["action"], string> = {
   set: "Cutoff set",
   moved: "Cutoff moved",
@@ -203,11 +208,13 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
   useEffect(() => { void load(); }, []);
 
   // The next period (so its cutoff can be declared ahead), every period
-  // so far, and any locked period older than the picker's list.
+  // so far, any locked period older than the picker's list, and the
+  // pre-AHS row (everything before 09/13/2026), which sorts last.
   const periods = useMemo(() => {
     const list = listPayPeriods();
     const next = list[0] ? payPeriodContaining(addDaysISO(list[0].end, 1)) : null;
-    const all: PayPeriod[] = next ? [next, ...list] : list;
+    const all: PayPeriod[] = next ? [next, ...list] : [...list];
+    all.push(PRE_AHS_PERIOD);
     for (const l of locks) {
       if (!all.some((p) => p.start === l.periodStart && p.end === l.periodEnd)) all.push({ start: l.periodStart, end: l.periodEnd });
     }
@@ -224,7 +231,7 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
   });
   const periodLabel = (lockId: string) => {
     const l = locks.find((x) => x.id === lockId);
-    return l ? `${fmtDay(l.periodStart)} – ${fmtDay(l.periodEnd)}` : "?";
+    return l ? periodText(l.periodStart, l.periodEnd) : "?";
   };
 
   const run = async (fn: () => Promise<void>) => {
@@ -321,7 +328,7 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
                     ) : (
                       <span className="font-semibold text-slate-200">{ACTION_LABEL[h.action]}</span>
                     )}
-                    <span className="text-muted-foreground">{fmtDay(h.periodStart)} – {fmtDay(h.periodEnd)}</span>
+                    <span className="text-muted-foreground">{periodText(h.periodStart, h.periodEnd)}</span>
                     {isReopen && h.reopenedUntil ? (
                       <span>until {formatCentral(h.reopenedUntil)}{h.reason ? ` · “${h.reason}”` : ""}{scope ? <span className="text-amber-200/90"> · {scope}</span> : null}</span>
                     ) : h.lockAt && h.action !== "removed" && h.action !== "relocked" ? (
@@ -436,7 +443,14 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, otherPeriods,
   return (
     <>
       <tr className="border-b border-white/5 align-middle">
-        <td className="px-4 py-2.5 whitespace-nowrap font-medium">{fmtDay(period.start)} – {fmtDay(period.end)}</td>
+        <td className="px-4 py-2.5 font-medium">
+          <span className="whitespace-nowrap">{periodText(period.start, period.end)}</span>
+          {isPreAhsPeriod(period.start, period.end) && (
+            <p className="mt-0.5 max-w-[16rem] text-[10px] font-normal text-muted-foreground">
+              Everything dated on or before {fmtDay(period.end)}, custom ranges included (pay before AHS payroll).
+            </p>
+          )}
+        </td>
         <td className="px-4 py-2.5">
           <span className="whitespace-nowrap">{badge}</span>
           {state.kind === "reopened" && (
@@ -461,7 +475,7 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, otherPeriods,
                 type="button"
                 disabled={busy}
                 onClick={() => {
-                  if (lockingNow && !confirm(`That time has already passed, so ${fmtDay(period.start)} – ${fmtDay(period.end)} locks right away. Continue?`)) return;
+                  if (lockingNow && !confirm(`That time has already passed, so ${periodText(period.start, period.end)} locks right away. Continue?`)) return;
                   void act(() => onSet(centralLocalToISO(cutoff)));
                 }}
                 className="btn text-xs px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
@@ -503,7 +517,7 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, otherPeriods,
                 type="button"
                 disabled={busy}
                 title="Remove this period's cutoff"
-                onClick={() => { if (confirm(`Remove the cutoff for ${fmtDay(period.start)} – ${fmtDay(period.end)}? The period becomes editable again.`)) void act(() => onRemove(lock.id)); }}
+                onClick={() => { if (confirm(`Remove the cutoff for ${periodText(period.start, period.end)}? The period becomes editable again.`)) void act(() => onRemove(lock.id)); }}
                 className="text-muted-foreground hover:text-red-300 p-1 disabled:opacity-50"
               >
                 <Trash2 className="h-4 w-4" />
@@ -658,7 +672,7 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, otherPeriods,
                           onChange={() => setAlsoIds((prev) => (prev.includes(o.lockId) ? prev.filter((x) => x !== o.lockId) : [...prev, o.lockId]))}
                           className="accent-amber-500"
                         />
-                        {fmtDay(o.start)} – {fmtDay(o.end)}
+                        {periodText(o.start, o.end)}
                         {o.running ? <LockOpen className="h-3 w-3 text-amber-300" /> : <Lock className="h-3 w-3 opacity-60" />}
                       </label>
                     );
@@ -685,7 +699,7 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, otherPeriods,
                   const replacing = others.filter((o) => o.running);
                   if (
                     replacing.length &&
-                    !confirm(`${replacing.map((o) => `${fmtDay(o.start)} – ${fmtDay(o.end)}`).join(", ")} ${replacing.length === 1 ? "is" : "are"} already reopened. Replace ${replacing.length === 1 ? "its" : "their"} end time, reason, areas and people with these?`)
+                    !confirm(`${replacing.map((o) => periodText(o.start, o.end)).join(", ")} ${replacing.length === 1 ? "is" : "are"} already reopened. Replace ${replacing.length === 1 ? "its" : "their"} end time, reason, areas and people with these?`)
                   ) return;
                   // Other periods get the typed end time; only this row keeps its exact stored one.
                   await onReopen(
