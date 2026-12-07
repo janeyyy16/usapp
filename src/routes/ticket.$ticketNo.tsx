@@ -12,6 +12,7 @@ import type { EncompassPartInfo } from "@/lib/encompassApi";
 import { savePartOrder, createPartOrderFromTicket, placeMarconeOrder, isMarconeDist, placeEncompassOrder, isEncompassDist, OrderPlacedNotSavedError, type MarconeOrderPayload, type ShipToAddress } from "@/lib/supabase/partOrders";
 import { getPartAddresses, getLocations } from "@/lib/supabase/locationManagement";
 import { PART_STATUS_OPTIONS } from "@/lib/partStatuses";
+import { partQuantityWarning, partQuantityConfirmText } from "@/lib/partQuantity";
 import { Copy, Compass, Map as MapIcon, CalendarDays, Send, ExternalLink, Pencil, Lock, Smartphone, ClipboardCheck, RotateCcw, ChevronDown, X, Search, Settings } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { isFirebaseReady, auth as firebaseAuth } from "@/lib/firebase/config";
@@ -5374,6 +5375,19 @@ function TicketDetailsPage() {
       alert("Nothing to update. Type a change in any cell first.");
       return;
     }
+    // Qty sanity check on every row whose Qty was changed (e.g. an invoice number typed into Qty).
+    const qtyWarnings: { label: string; warning: string }[] = [];
+    for (const [rowId, patch] of Object.entries(rowEdits)) {
+      if (patch.quantity === undefined) continue;
+      const before = partRows.find((r) => r.id === rowId);
+      if (!before || String(before.quantity ?? "").trim() === String(patch.quantity ?? "").trim()) continue;
+      const after = { ...before, ...patch };
+      const warning = partQuantityWarning(after.quantity, {
+        invoiceNo: after.invoiceNo, poNo: after.poNo, orderNo: after.orderNo, partNo: after.partNo, partPrice: after.partPrice,
+      });
+      if (warning) qtyWarnings.push({ label: after.partNo || "A part", warning });
+    }
+    if (qtyWarnings.length > 0 && !window.confirm(partQuantityConfirmText(qtyWarnings))) return;
     setRowEditsSaving(true);
     try {
       const merged: Array<{ before: PartTransactionRow; after: PartTransactionRow }> = [];
@@ -5496,6 +5510,17 @@ function TicketDetailsPage() {
       alert(`Parts are locked because this ticket is "${ticket?.status}". Only Parts / Claims / Admin / Manager / Branch Manager roles can edit them.`);
       void notifyUnauthorizedPartEdit(existing);
       return;
+    }
+
+    // Qty sanity check (e.g. an invoice number typed into Qty) — new lines, or an edit that changed Qty.
+    {
+      const before = editingPartId ? partRows.find((r) => r.id === editingPartId) ?? null : null;
+      if (!before || String(before.quantity ?? "").trim() !== partDraft.quantity.trim()) {
+        const warning = partQuantityWarning(partDraft.quantity, {
+          invoiceNo: partDraft.invoiceNo, poNo: partDraft.poNo, orderNo: partDraft.orderNo, partNo: partDraft.partNo, partPrice: partDraft.partPrice,
+        });
+        if (warning && !window.confirm(partQuantityConfirmText([{ label: partDraft.partNo.trim() || "This part", warning }]))) return;
+      }
     }
 
     const rowId = editingPartId ?? (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
