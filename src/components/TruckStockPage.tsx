@@ -16,7 +16,7 @@
  * else (as an alert), goes on Admin → Activity Logs under Parts.
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearch } from "@tanstack/react-router";
 import { Plus, Pencil, Trash2, Save, X, Upload, Download, ChevronDown, ArrowRightLeft, Lock, History } from "lucide-react";
 import { useAuth } from "@/lib/auth";
@@ -90,11 +90,24 @@ import { diffEntries, readRows, trySaveBulkChange } from "@/lib/supabase/bulkCha
 import { needsPassword } from "@/lib/passwordChecks";
 
 const TRUCK_STOCK_IMPORT_CHECK = "truck-stock-import";
+const TRUCK_STOCK_DELETE_CHECK = "truck-stock-delete";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { useRememberedState } from "@/hooks/useRememberedState";
 import { useColumnFunnels } from "@/hooks/useColumnFunnels";
 
 const PAGE_SIZE_OPTIONS = [25, 50, 75, 100, 125] as const;
+
+/** The last loaded lists, kept in memory for this browser tab so coming back to Truck Stock is instant. */
+const pageCache: {
+  rows?: TruckStockRow[];
+  used?: TruckStockUsedRow[];
+  missing?: TruckStockMissingRow[];
+  onTicket?: TruckStockOnTicketRow[];
+  lines?: TruckStockStatusLine[];
+  onEbay?: Map<string, number>;
+} = {};
+
+const money = (n: number) => n.toLocaleString("en-US", { style: "currency", currency: "USD" });
 
 function formatDateAdded(iso?: string): string {
   if (!iso) return "—";
@@ -162,9 +175,9 @@ export function TruckStockPanel() {
   const { displayName, role, realRole, extraRoles } = useAuth();
   // Import is Admin / SuperAdmin / SuperSuperAdmin (primary or extra role) — the real role, so a "View as" preview doesn't change it.
   const canImport = isAdminOrAboveHolder(realRole ?? role, extraRoles);
-  const [rows, setRows] = useState<TruckStockRow[]>([]);
+  const [rows, setRows] = useState<TruckStockRow[]>(() => pageCache.rows ?? []);
   // Parts used on a ticket (migration 0422). null until loaded, or when the table isn't there yet (usedError).
-  const [usedRows, setUsedRows] = useState<TruckStockUsedRow[] | null>(null);
+  const [usedRows, setUsedRows] = useState<TruckStockUsedRow[] | null>(() => pageCache.used ?? null);
   const [usedError, setUsedError] = useState<string | null>(null);
   const [view, setView] = useState<"stock" | StatusTab | "ticket" | "used" | "missing">("stock");
   // Stock and the Sold / eBay / B2B / Return tabs all show the stock table.
@@ -172,14 +185,14 @@ export function TruckStockPanel() {
   // Used list: only the ones used without a ticket.
   const [noTicketOnly, setNoTicketOnly] = useState(false);
   // Parts nobody can find (migration 0478). null until loaded, or when the table isn't there yet (missingError).
-  const [missingRows, setMissingRows] = useState<TruckStockMissingRow[] | null>(null);
+  const [missingRows, setMissingRows] = useState<TruckStockMissingRow[] | null>(() => pageCache.missing ?? null);
   const [missingError, setMissingError] = useState<string | null>(null);
   const [missingShow, setMissingShow] = useState<"open" | "found" | "all">("open");
   // Parts taken for a ticket, not used yet (migration 0498). null until loaded, or when the table isn't there yet (onTicketError).
-  const [onTicketRows, setOnTicketRows] = useState<TruckStockOnTicketRow[] | null>(null);
+  const [onTicketRows, setOnTicketRows] = useState<TruckStockOnTicketRow[] | null>(() => pageCache.onTicket ?? null);
   const [onTicketError, setOnTicketError] = useState<string | null>(null);
   // Sold / B2B / Return units (migration 0501). null until loaded, or when the table isn't there yet.
-  const [statusLines, setStatusLines] = useState<TruckStockStatusLine[] | null>(null);
+  const [statusLines, setStatusLines] = useState<TruckStockStatusLine[] | null>(() => pageCache.lines ?? null);
   const [statusLinesError, setStatusLinesError] = useState<string | null>(null);
   // Status set to Ticket / Used / Missing on save: how many, ticket # / reason, note.
   const [moveAsk, setMoveAsk] = useState<"ticket" | "used" | "missing" | TruckStockStatusLineKind | null>(null);
@@ -191,9 +204,15 @@ export function TruckStockPanel() {
   /** Ticket numbers on the Used list that are tickets in the app (linked); null until looked up. */
   const [ticketsInApp, setTicketsInApp] = useState<Set<string> | null>(null);
   const [locations, setLocations] = useState<LocationRow[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !pageCache.rows);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Keep the last copy for the next visit (shown at once, then refreshed).
+  useEffect(() => { if (!loading) pageCache.rows = rows; }, [rows, loading]);
+  useEffect(() => { if (usedRows) pageCache.used = usedRows; }, [usedRows]);
+  useEffect(() => { if (missingRows) pageCache.missing = missingRows; }, [missingRows]);
+  useEffect(() => { if (onTicketRows) pageCache.onTicket = onTicketRows; }, [onTicketRows]);
+  useEffect(() => { if (statusLines) pageCache.lines = statusLines; }, [statusLines]);
 
   // Search, branch and status are remembered while this tab is open (useRememberedState).
   const [search, setSearch] = useRememberedState("truck-stock:search", "");
@@ -216,6 +235,23 @@ export function TruckStockPanel() {
   // Import asks for the importer's own login password first, every time. Once
   // it checks out, the next file picked (within 2 minutes) is let through.
   const [askingImportPassword, setAskingImportPassword] = useState(false);
+  // Deletes: password once per visit to this page (deleteUnlocked resets when
+  // they leave), then a Yes / No on every delete.
+  const deleteUnlocked = useRef(false);
+  const [deletePassword, setDeletePassword] = useState<{ ok: () => void; cancel: () => void } | null>(null);
+  const [deleteAsk, setDeleteAsk] = useState<{ message: string; resolve: (yes: boolean) => void } | null>(null);
+  const askDelete = (message: string) =>
+    new Promise<boolean>((resolve) => {
+      const confirmStep = () => setDeleteAsk({ message, resolve });
+      if (deleteUnlocked.current || !needsPassword(TRUCK_STOCK_DELETE_CHECK)) {
+        confirmStep();
+        return;
+      }
+      setDeletePassword({
+        ok: () => { deleteUnlocked.current = true; setDeletePassword(null); confirmStep(); },
+        cancel: () => { setDeletePassword(null); resolve(false); },
+      });
+    });
   // Delete a whole branch's list (Admin and above, password every time — migration 0484).
   const [showBranchDelete, setShowBranchDelete] = useState(false);
   const [showImportHistory, setShowImportHistory] = useState(false);
@@ -230,7 +266,8 @@ export function TruckStockPanel() {
     let alive = true;
     (async () => {
       try {
-        setLoading(true);
+        // A copy from the last visit is already showing: refresh quietly behind it.
+        if (!pageCache.rows) setLoading(true);
         const [stock, locs] = await Promise.all([getTruckStock(), getLocations().catch(() => [])]);
         if (!alive) return;
         setRows(stock);
@@ -287,10 +324,10 @@ export function TruckStockPanel() {
   // Units Listed on Parts Daily Report eBAY (migration 0477): still on the
   // shelf, but not available to pull or transfer. Marking a listing Sold
   // there takes it off Quantity.
-  const [onEbayCounts, setOnEbayCounts] = useState<Map<string, number>>(new Map());
+  const [onEbayCounts, setOnEbayCounts] = useState<Map<string, number>>(() => pageCache.onEbay ?? new Map());
   useEffect(() => {
     getOnEbayCounts()
-      .then(setOnEbayCounts)
+      .then((m) => { pageCache.onEbay = m; setOnEbayCounts(m); })
       .catch((err) => console.warn("Couldn't load eBay listings for Truck Stock:", err));
   }, []);
   const onEbayByRow = useMemo(() => allocateOnEbay(rows, onEbayCounts), [rows, onEbayCounts]);
@@ -351,6 +388,14 @@ export function TruckStockPanel() {
     return map;
   }, [rows, onEbayByRow]);
 
+  // Cost (migration 0504): shown once the column exists.
+  const hasCost = useMemo(() => rows.some((r) => r.unitCost !== undefined), [rows]);
+  const rowById = useMemo(() => new Map(rows.map((r) => [r.id, r])), [rows]);
+  // Slow parts: on the shelf 90+ days and not listed on eBay.
+  const [slowOnly, setSlowOnly] = useState(false);
+  const isSlow = (r: TruckStockRow) =>
+    (r.status === "in_stock" || r.status === "ebay") && r.quantity > 0 && (agingDays(r.createdAt) ?? 0) >= 90 && (onEbayByRow.get(r.id) ?? 0) === 0;
+
   const filteredRows = useMemo(() => {
     const s = search.trim().toLowerCase();
     return rows.filter((r) => {
@@ -367,6 +412,7 @@ export function TruckStockPanel() {
         if (r.status !== "ebay" && isStatusTab(r.status)) return false;
         if (listed > 0 && listed >= r.quantity) return false;
         if (statusFilter && !isStatusTab(statusFilter) && r.status !== statusFilter) return false;
+        if (slowOnly && !isSlow(r)) return false;
       }
       if (!s) return true;
       return (
@@ -376,7 +422,7 @@ export function TruckStockPanel() {
         r.storageLocation.toLowerCase().includes(s)
       );
     });
-  }, [rows, search, branchFilter, statusFilter, view, onEbayByRow]);
+  }, [rows, search, branchFilter, statusFilter, view, onEbayByRow, slowOnly]);
 
   // Row counts per status tab (whole list, before search / branch).
   const statusTabCounts = useMemo(() => {
@@ -393,7 +439,7 @@ export function TruckStockPanel() {
     return out;
   }, [rows, statusLines, onEbayByRow]);
 
-  const filteredLines = useMemo(() => {
+  const searchedLines = useMemo(() => {
     if (!isLineKind(view)) return [];
     const s = search.trim().toLowerCase();
     return (statusLines ?? []).filter((l) => {
@@ -415,6 +461,7 @@ export function TruckStockPanel() {
       Description: (r) => r.description.trim(),
       Brand: (r) => r.manufacturer.trim(),
       Qty: (r) => String(r.quantity),
+      Cost: (r) => (r.unitCost === null || r.unitCost === undefined ? "No cost" : money(r.unitCost)),
       "On eBay": (r) => String(onEbayByRow.get(r.id) ?? 0),
       Available: (r) => String(availableOf(r)),
       Status: (r) => truckStockStatusOption(r.status).label,
@@ -434,7 +481,7 @@ export function TruckStockPanel() {
   );
   const shownRows = stockFunnels.visible;
 
-  const filteredUsed = useMemo(() => {
+  const searchedUsed = useMemo(() => {
     const s = search.trim().toLowerCase();
     return (usedRows ?? []).filter((r) => {
       if (!branchOk(r.branch)) return false;
@@ -444,7 +491,7 @@ export function TruckStockPanel() {
     });
   }, [usedRows, search, branchFilter, noTicketOnly]);
 
-  const filteredMissing = useMemo(() => {
+  const searchedMissing = useMemo(() => {
     const s = search.trim().toLowerCase();
     return (missingRows ?? []).filter((r) => {
       if (!branchOk(r.branch)) return false;
@@ -456,7 +503,7 @@ export function TruckStockPanel() {
   }, [missingRows, search, branchFilter, missingShow]);
   const openMissingCount = useMemo(() => (missingRows ?? []).filter((r) => !r.foundAt).length, [missingRows]);
 
-  const filteredOnTicket = useMemo(() => {
+  const searchedOnTicket = useMemo(() => {
     const s = search.trim().toLowerCase();
     return (onTicketRows ?? []).filter((r) => {
       if (!branchOk(r.branch)) return false;
@@ -464,6 +511,152 @@ export function TruckStockPanel() {
       return [r.partNo, r.ticketNo, r.description, r.tech, r.storageLocation, r.notes, r.takenByName].some((v) => v.toLowerCase().includes(s));
     });
   }, [onTicketRows, search, branchFilter]);
+
+  // Excel-style funnels on the Sold / B2B / Return, Used, On Ticket and Missing tables.
+  const dayText = (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleDateString("en-US") : "");
+  const lineType = (l: TruckStockStatusLine) =>
+    l.ebayOrderId ? (l.ebayTookStock ? "eBay order" : !l.truckStockId ? "NOT ON TRUCK STOCK" : "eBay · row was 0") : l.closedAt ? "Returned" : "By hand";
+  const lineFunnels = useColumnFunnels(
+    searchedLines,
+    {
+      Branch: (l) => l.branch.trim(),
+      "Part No": (l) => l.partNo.trim(),
+      Qty: (l) => String(l.quantity),
+      "Return Type": (l) => l.returnType.trim(),
+      Description: (l) => l.description.trim(),
+      "Stored At": (l) => l.storageLocation.trim(),
+      "eBay Status": (l) => (l.ebayOrderId ? l.ebayStatus || "Not found" : "Not eBay"),
+      Note: (l) => l.notes.trim(),
+      Added: (l) => dayText(l.createdAt),
+      "Added By": (l) => l.createdByName.trim(),
+      Type: lineType,
+    },
+    (l) => l.id,
+  );
+  const filteredLines = lineFunnels.visible;
+  const usedFunnels = useColumnFunnels(
+    searchedUsed,
+    {
+      "Part No": (r) => r.partNo.trim(),
+      "Ticket #": (r) => r.ticketNo.trim(),
+      Qty: (r) => String(r.quantity),
+      "Date Used": (r) => usedDateText(r.usedDate),
+      Tech: (r) => r.tech.trim(),
+      "Stored At": (r) => r.storageLocation.trim(),
+      Description: (r) => r.description.trim(),
+      Notes: (r) => r.notes.trim(),
+    },
+    (r) => r.id,
+  );
+  const filteredUsed = usedFunnels.visible;
+  const onTicketFunnels = useColumnFunnels(
+    searchedOnTicket,
+    {
+      "Part No": (r) => r.partNo.trim(),
+      "Ticket #": (r) => r.ticketNo.trim(),
+      Qty: (r) => String(r.quantity),
+      Request: (r) => (r.requestStatus === null ? "Set to TICKET" : r.requestStatus || "—"),
+      "Date Taken": (r) => usedDateText(r.takenDate),
+      Tech: (r) => r.tech.trim(),
+      "Stored At": (r) => r.storageLocation.trim(),
+      Description: (r) => r.description.trim(),
+      Notes: (r) => r.notes.trim(),
+    },
+    (r) => r.id,
+  );
+  const filteredOnTicket = onTicketFunnels.visible;
+  const missingFunnels = useColumnFunnels(
+    searchedMissing,
+    {
+      Branch: (r) => r.branch.trim(),
+      "Part No": (r) => r.partNo.trim(),
+      Qty: (r) => String(r.quantity),
+      Description: (r) => r.description.trim(),
+      "Stored At": (r) => r.storageLocation.trim(),
+      Note: (r) => r.notes.trim(),
+      Reported: (r) => dayText(r.reportedAt),
+      Status: (r) => (r.foundAt ? "Found" : "Missing"),
+    },
+    (r) => r.id,
+  );
+  const filteredMissing = missingFunnels.visible;
+  const anyFunnel = stockFunnels.activeCount + lineFunnels.activeCount + usedFunnels.activeCount + onTicketFunnels.activeCount + missingFunnels.activeCount > 0;
+
+  // Sold card date range: preset (remembered) or custom From / To (YYYY-MM-DD).
+  const [soldRange, setSoldRange] = useRememberedState("truck-stock:sold-range", "month");
+  const [soldFrom, setSoldFrom] = useState("");
+  const [soldTo, setSoldTo] = useState("");
+  const soldWindow = useMemo(() => {
+    const now = new Date();
+    const day = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    const today = day(now);
+    const plus = (d: Date, n: number) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+    const fmt = (d: Date) => d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+    let from: Date | null = null;
+    let to: Date | null = plus(today, 1);
+    let label = "";
+    if (soldRange === "today") { from = today; label = "today"; }
+    else if (soldRange === "7d") { from = plus(today, -6); label = "last 7 days"; }
+    else if (soldRange === "30d") { from = plus(today, -29); label = "last 30 days"; }
+    else if (soldRange === "last-month") { from = new Date(now.getFullYear(), now.getMonth() - 1, 1); to = new Date(now.getFullYear(), now.getMonth(), 1); label = from.toLocaleDateString("en-US", { month: "long" }); }
+    else if (soldRange === "year") { from = new Date(now.getFullYear(), 0, 1); label = String(now.getFullYear()); }
+    else if (soldRange === "all") { from = null; to = null; label = "all time"; }
+    else if (soldRange === "custom") {
+      const p = (v: string) => (/^d{4}-d{2}-d{2}$/.test(v) ? new Date(`${v}T00:00:00`) : null);
+      from = p(soldFrom);
+      const t = p(soldTo);
+      to = t ? plus(t, 1) : null;
+      label = from || t ? `${from ? fmt(from) : "…"} – ${t ? fmt(t) : "today"}` : "all time";
+    } else { from = new Date(now.getFullYear(), now.getMonth(), 1); label = now.toLocaleDateString("en-US", { month: "long" }); }
+    return { from: from ? from.getTime() : -Infinity, to: to ? to.getTime() : Infinity, label };
+  }, [soldRange, soldFrom, soldTo]);
+
+  // Summary cards (follow the branch filter): per branch and in total.
+  const summary = useMemo(() => {
+    type Sum = { branch: string; units: number; parts: number; value: number; noCost: number; onEbay: number; soldUnits: number; soldEarnings: number; soldProfit: number; soldNoCost: number; missing: number; slow: number; slowUnits: number };
+    const blank = (branch: string): Sum => ({ branch, units: 0, parts: 0, value: 0, noCost: 0, onEbay: 0, soldUnits: 0, soldEarnings: 0, soldProfit: 0, soldNoCost: 0, missing: 0, slow: 0, slowUnits: 0 });
+    const by = new Map<string, Sum>();
+    const get = (b: string) => {
+      const label = b || "Unassigned";
+      const k = normBranch(label);
+      if (!by.has(k)) by.set(k, blank(label));
+      return by.get(k)!;
+    };
+    for (const r of rows) {
+      if (!branchOk(r.branch) || (r.status !== "in_stock" && r.status !== "ebay") || r.quantity <= 0) continue;
+      const g = get(r.branch);
+      g.units += r.quantity;
+      g.parts++;
+      g.onEbay += onEbayByRow.get(r.id) ?? 0;
+      if (r.unitCost === null || r.unitCost === undefined) g.noCost++;
+      else g.value += r.unitCost * r.quantity;
+      if (isSlow(r)) { g.slow++; g.slowUnits += r.quantity; }
+    }
+    for (const l of statusLines ?? []) {
+      const at = Date.parse(l.createdAt);
+      if (l.kind !== "sold" || !branchOk(l.branch) || !(at >= soldWindow.from && at < soldWindow.to)) continue;
+      const g = get(l.branch);
+      g.soldUnits += l.quantity;
+      if (l.ebayEarnings !== null) {
+        g.soldEarnings += l.ebayEarnings;
+        const cost = l.truckStockId ? rowById.get(l.truckStockId)?.unitCost : undefined;
+        if (cost === null || cost === undefined) g.soldNoCost++;
+        else g.soldProfit += l.ebayEarnings - cost * l.quantity;
+      }
+    }
+    for (const m of missingRows ?? []) {
+      if (m.foundAt || !branchOk(m.branch)) continue;
+      get(m.branch).missing += m.quantity;
+    }
+    const list = [...by.values()].sort((a, b) => a.branch.localeCompare(b.branch));
+    const total = list.reduce((t, g) => {
+      (Object.keys(t) as (keyof Sum)[]).forEach((k) => { if (k !== "branch") (t[k] as number) += g[k] as number; });
+      return t;
+    }, blank("All"));
+    return { list, total, monthLabel: soldWindow.label };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rows, statusLines, missingRows, onEbayByRow, rowById, branchFilter, soldWindow]);
+  const [showSummaryBranches, setShowSummaryBranches] = useRememberedState("truck-stock:summary-branches", "");
 
   // Any filter changing invalidates whatever page we were on.
   useEffect(() => {
@@ -509,6 +702,9 @@ export function TruckStockPanel() {
       .sort((a, b) => a[0].localeCompare(b[0]));
   }, [filteredOnTicket, safePage, pageSize]);
 
+  // A branch whose rows didn't change keeps its old array, so after a save
+  // only the edited branch's section redraws (BranchSection is memoized).
+  const prevBranchRows = useRef(new Map<string, TruckStockRow[]>());
   const groupedByBranch = useMemo(() => {
     const map = new Map<string, { label: string; rows: TruckStockRow[] }>();
     pagedRows.forEach((r) => {
@@ -517,9 +713,18 @@ export function TruckStockPanel() {
       if (!map.has(key)) map.set(key, { label, rows: [] });
       map.get(key)!.rows.push(r);
     });
-    return Array.from(map.values())
-      .map((g) => [g.label, g.rows] as [string, TruckStockRow[]])
+    const prev = prevBranchRows.current;
+    const next = new Map<string, TruckStockRow[]>();
+    const out = Array.from(map.entries())
+      .map(([key, g]) => {
+        const old = prev.get(key);
+        const rows = old && old.length === g.rows.length && old.every((r, i) => r === g.rows[i]) ? old : g.rows;
+        next.set(key, rows);
+        return [g.label, rows] as [string, TruckStockRow[]];
+      })
       .sort((a, b) => a[0].localeCompare(b[0]));
+    prevBranchRows.current = next;
+    return out;
   }, [pagedRows]);
 
   const handleSave = () => void saveDraft();
@@ -718,7 +923,7 @@ export function TruckStockPanel() {
   };
 
   const handleDelete = async (row: TruckStockRow) => {
-    if (!confirm(`Remove ${row.partNo} from ${row.branch}?`)) return;
+    if (!await askDelete(`Remove ${row.partNo} from ${row.branch}?`)) return;
     setBusy(true);
     try {
       await deleteTruckStockRow(row.id);
@@ -747,7 +952,7 @@ export function TruckStockPanel() {
   };
 
   const handleDeleteMissing = async (m: TruckStockMissingRow) => {
-    if (!confirm(`Remove this Missing entry (${m.quantity} × ${m.partNo} at ${m.branch})?${m.foundAt ? "" : "\n\nThis does NOT put them back on stock — use Found for that."}`)) return;
+    if (!await askDelete(`Remove this Missing entry (${m.quantity} × ${m.partNo} at ${m.branch})?${m.foundAt ? "" : "\n\nThis does NOT put them back on stock — use Found for that."}`)) return;
     setBusy(true);
     try {
       await deleteTruckStockMissing(m.id);
@@ -820,7 +1025,7 @@ ${noteAdd}` : noteAdd });
       alert("This line follows its Truck Stock Request — it leaves On Ticket when the request is rejected, or moves to Used when the part is marked Used on the ticket. Use Back to stock to cancel a pending request.");
       return;
     }
-    if (!confirm(`Remove this On Ticket line (${line.quantity} × ${line.partNo}, ticket ${line.ticketNo})?\n\nThis does NOT put them back on stock — use Back to stock for that.`)) return;
+    if (!await askDelete(`Remove this On Ticket line (${line.quantity} × ${line.partNo}, ticket ${line.ticketNo})?\n\nThis does NOT put them back on stock — use Back to stock for that.`)) return;
     setBusy(true);
     try {
       await deleteTruckStockOnTicket(line.id);
@@ -864,7 +1069,7 @@ ${noteAdd}` : noteAdd });
     }
   };
   const handleLineDelete = async (l: TruckStockStatusLine) => {
-    if (!confirm(`Remove this line (${l.quantity} × ${l.partNo} at ${l.branch})?\n\nThis does NOT put them back on stock — use Back to stock for that.`)) return;
+    if (!await askDelete(`Remove this line (${l.quantity} × ${l.partNo} at ${l.branch})?\n\nThis does NOT put them back on stock — use Back to stock for that.`)) return;
     setBusy(true);
     try {
       await deleteTruckStockStatusLine(l.id);
@@ -877,7 +1082,7 @@ ${noteAdd}` : noteAdd });
   };
 
   const handleDeleteUsed = async (row: TruckStockUsedRow) => {
-    if (!confirm(`Remove ${row.partNo}${row.ticketNo ? ` (ticket ${row.ticketNo})` : ""} from the Used list at ${row.branch}?`)) return;
+    if (!await askDelete(`Remove ${row.partNo}${row.ticketNo ? ` (ticket ${row.ticketNo})` : ""} from the Used list at ${row.branch}?`)) return;
     setBusy(true);
     try {
       await deleteTruckStockUsedRow(row.id);
@@ -1210,6 +1415,22 @@ ${noteAdd}` : noteAdd });
           </div>
         ) : null}
 
+        {loading ? null : <StockSummaryCards
+          summary={summary}
+          hasCost={hasCost}
+          showBranches={showSummaryBranches === "1"}
+          onToggleBranches={() => setShowSummaryBranches(showSummaryBranches === "1" ? "" : "1")}
+          onView={(v) => { setView(v); if (v !== "stock") setSlowOnly(false); }}
+          onSlow={() => { setView("stock"); setSlowOnly(true); }}
+          branchFilter={branchFilter}
+          soldRange={soldRange}
+          onSoldRange={setSoldRange}
+          soldFrom={soldFrom}
+          soldTo={soldTo}
+          onSoldFrom={setSoldFrom}
+          onSoldTo={setSoldTo}
+        />}
+
         <div className="flex flex-wrap items-center gap-3 rounded-xl border border-white/10 bg-white/5 p-3">
           <div className="inline-flex rounded-md border border-white/15 bg-slate-950 p-0.5 text-sm" role="tablist" aria-label="Truck Stock view">
             {(["stock", ...STATUS_TABS, "ticket", "used", "missing"] as const).map((v) => (
@@ -1292,10 +1513,18 @@ ${noteAdd}` : noteAdd });
               <option key={s.value} value={s.value}>{s.label}</option>
             ))}
           </select>
-          {(search || branchFilter || statusFilter) && (
+          {slowOnly && view === "stock" ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/50 bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-amber-200" title="IN STOCK / EBAY rows added 90+ days ago with nothing listed on eBay: list them, or send them to a branch that needs them">
+              Slow parts: 90+ days, not on eBay
+              <button type="button" onClick={() => setSlowOnly(false)} className="rounded p-0.5 hover:bg-white/10" aria-label="Show all stock">
+                <X className="h-3 w-3" />
+              </button>
+            </span>
+          ) : null}
+          {(search || branchFilter || statusFilter || anyFunnel || slowOnly) && (
             <button
               type="button"
-              onClick={() => { setSearch(""); setBranchFilter(""); setStatusFilter(""); }}
+              onClick={() => { setSearch(""); setBranchFilter(""); setStatusFilter(""); setSlowOnly(false); stockFunnels.clear(); lineFunnels.clear(); usedFunnels.clear(); onTicketFunnels.clear(); missingFunnels.clear(); }}
               className="rounded border border-white/15 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-white/10"
             >
               Clear filters
@@ -1384,7 +1613,7 @@ ${noteAdd}` : noteAdd });
           );
         })() : null}
 
-        {draft && !draft.id ? <DraftEditor draft={draft} setDraft={setDraft} onSave={handleSave} onCancel={() => setDraft(null)} branchOptions={branchOptions} busy={busy} /> : null}
+        {draft && !draft.id ? <DraftEditor showCost={hasCost} draft={draft} setDraft={setDraft} onSave={handleSave} onCancel={() => setDraft(null)} branchOptions={branchOptions} busy={busy} /> : null}
 
         {view === "ticket" ? (
           onTicketRows === null ? (
@@ -1405,7 +1634,7 @@ ${noteAdd}` : noteAdd });
             <>
               <p className="text-xs text-slate-400">When a part is marked <span className="font-semibold text-slate-200">Used</span> on its ticket, its line moves to the Used tab by itself. Not needed? <span className="font-semibold text-slate-200">Back to stock</span> puts it back.</p>
               {groupedOnTicket.map(([branch, branchRows]) => (
-                <OnTicketBranchSection key={branch} branch={branch} rows={branchRows} ticketsInApp={ticketsInApp} onBack={handleBackToStock} onDelete={handleDeleteOnTicket} busy={busy} />
+                <OnTicketBranchSection key={branch} funnel={onTicketFunnels.funnel} branch={branch} rows={branchRows} ticketsInApp={ticketsInApp} onBack={handleBackToStock} onDelete={handleDeleteOnTicket} busy={busy} />
               ))}
             </>
           )
@@ -1426,7 +1655,7 @@ ${noteAdd}` : noteAdd });
             </div>
           ) : (
             groupedUsed.map(([branch, branchRows]) => (
-              <UsedBranchSection key={branch} branch={branch} rows={branchRows} ticketsInApp={ticketsInApp} onDelete={handleDeleteUsed} busy={busy} />
+              <UsedBranchSection key={branch} funnel={usedFunnels.funnel} branch={branch} rows={branchRows} ticketsInApp={ticketsInApp} onDelete={handleDeleteUsed} busy={busy} />
             ))
           )
         ) : view === "missing" ? (
@@ -1445,14 +1674,14 @@ ${noteAdd}` : noteAdd });
                 : "No missing parts match the search / filters."}
             </div>
           ) : (
-            <MissingList rows={pagedMissing} onFound={handleFound} onDelete={handleDeleteMissing} busy={busy} />
+            <MissingList funnel={missingFunnels.funnel} rows={pagedMissing} onFound={handleFound} onDelete={handleDeleteMissing} busy={busy} />
           )
         ) : loading ? (
           <div className="rounded border border-white/10 bg-white/5 p-6 text-center text-sm text-slate-400">
             Loading…
           </div>
         ) : isLineKind(view) && (statusLines === null || filteredLines.length > 0) && groupedByBranch.length === 0 ? (
-          <StatusLinesBlock kind={view} lines={statusLines} error={statusLinesError} filtered={filteredLines} onBack={handleLineBack} onReturned={handleLineReturned} onDelete={handleLineDelete} busy={busy} />
+          <StatusLinesBlock funnel={lineFunnels.funnel} rowById={rowById} kind={view} lines={statusLines} error={statusLinesError} filtered={filteredLines} onBack={handleLineBack} onReturned={handleLineReturned} onDelete={handleLineDelete} busy={busy} />
         ) : groupedByBranch.length === 0 ? (
           <div className="rounded border border-white/10 bg-white/5 p-6 text-center text-sm text-slate-400">
             {isStatusTab(view)
@@ -1466,7 +1695,7 @@ ${noteAdd}` : noteAdd });
         ) : (
           <>
           {isLineKind(view) ? (
-            <StatusLinesBlock kind={view} lines={statusLines} error={statusLinesError} filtered={filteredLines} onBack={handleLineBack} onReturned={handleLineReturned} onDelete={handleLineDelete} busy={busy} />
+            <StatusLinesBlock funnel={lineFunnels.funnel} rowById={rowById} kind={view} lines={statusLines} error={statusLinesError} filtered={filteredLines} onBack={handleLineBack} onReturned={handleLineReturned} onDelete={handleLineDelete} busy={busy} />
           ) : null}
           {isLineKind(view) && filteredLines.length > 0 ? <p className="text-xs text-slate-400">Rows set to {STATUS_TAB_LABEL[view].toUpperCase()} as a whole (before "how many"):</p> : null}
           {groupedByBranch.map(([branch, branchRows]) => (
@@ -1479,7 +1708,11 @@ ${noteAdd}` : noteAdd });
               availableOf={availableOf}
               funnel={stockFunnels.funnel}
               rowPin={stockFunnels.rowPin}
-              editingRow={draft && draft.id ? draft : null}
+              editingRow={draft && draft.id && branchRows.some((r) => r.id === draft.id) ? draft : null}
+              anyEditing={!!(draft && draft.id)}
+              funnelState={stockFunnels.filters}
+              showCost={hasCost}
+              funnelRows={filteredRows}
               setEditingRow={setDraft}
               onEdit={(r) => setDraft({ ...r })}
               onDelete={handleDelete}
@@ -1573,6 +1806,16 @@ ${noteAdd}` : noteAdd });
           />
         ) : null}
 
+        {deletePassword ? (
+          <PasswordGateModal gateKey={TRUCK_STOCK_DELETE_CHECK} title="Delete on Truck Stock" onUnlocked={deletePassword.ok} onCancel={deletePassword.cancel} />
+        ) : null}
+        {deleteAsk ? (
+          <DeleteConfirmDialog
+            message={deleteAsk.message}
+            onAnswer={(yes) => { deleteAsk.resolve(yes); setDeleteAsk(null); }}
+          />
+        ) : null}
+
         {askingImportPassword ? (
           <PasswordGateModal
             gateKey={TRUCK_STOCK_IMPORT_CHECK}
@@ -1603,7 +1846,24 @@ ${noteAdd}` : noteAdd });
   );
 }
 
-function BranchSection({
+// Memoized: typing in an edit row only redraws that row's branch. Function
+// props are left out of the check on purpose (they're re-made every render
+// but do the same thing); the data they read is compared instead.
+const BranchSection = memo(BranchSectionInner, (a, b) =>
+  a.branch === b.branch &&
+  a.rows === b.rows &&
+  a.totalsByPart === b.totalsByPart &&
+  a.onEbayByRow === b.onEbayByRow &&
+  a.editingRow === b.editingRow &&
+  a.anyEditing === b.anyEditing &&
+  a.funnelState === b.funnelState &&
+  a.funnelRows === b.funnelRows &&
+  a.showCost === b.showCost &&
+  a.branchOptions === b.branchOptions &&
+  a.busy === b.busy,
+);
+
+function BranchSectionInner({
   branch,
   rows,
   totalsByPart,
@@ -1612,6 +1872,8 @@ function BranchSection({
   funnel,
   rowPin,
   editingRow,
+  anyEditing,
+  showCost,
   setEditingRow,
   onEdit,
   onDelete,
@@ -1632,6 +1894,13 @@ function BranchSection({
   funnel: (col: string) => React.ReactNode;
   rowPin: (key: string) => { onFocus: () => void; onBlur: (e: React.FocusEvent<HTMLElement>) => void };
   editingRow: TruckStockRow | null;
+  /** Some row (maybe in another branch) is being edited: lock the other rows' buttons. */
+  anyEditing: boolean;
+  /** Cost column (migration 0504 in). */
+  showCost: boolean;
+  /** Only used to know when to redraw (funnel selections / the rows they list). */
+  funnelState: unknown;
+  funnelRows: unknown;
   setEditingRow: (r: TruckStockRow | null) => void;
   onEdit: (r: TruckStockRow) => void;
   onDelete: (r: TruckStockRow) => void;
@@ -1651,13 +1920,14 @@ function BranchSection({
       </div>
       <div className="overflow-x-auto">
         {/* Fixed column widths so every branch section lines up. */}
-        <table className="w-full min-w-[1400px] table-fixed text-xs text-white [overflow-wrap:anywhere]">
+        <table className={`w-full ${showCost ? "min-w-[1480px]" : "min-w-[1400px]"} table-fixed text-xs text-white [overflow-wrap:anywhere]`}>
           <colgroup>
             <col className="w-[9%]" />
             <col className="w-[8%]" />
             <col className="w-[9%]" />
             <col className="w-[6%]" />
             <col className="w-[5%]" />
+            {showCost ? <col className="w-[5%]" /> : null}
             <col className="w-[5%]" />
             <col className="w-[6%]" />
             <col className="w-[7%]" />
@@ -1676,6 +1946,7 @@ function BranchSection({
                 { h: "Description" },
                 { h: "Brand" },
                 { h: "Qty", right: true },
+                ...(showCost ? [{ h: "Cost", right: true, title: "Cost of one unit. Value = Qty × Cost." }] : []),
                 { h: "On eBay", right: true, title: "Units listed on eBay (Parts Daily Report eBAY → Listings, status Listed) — still on the shelf, can't be pulled or transferred" },
                 { h: "Available", right: true, title: "Qty minus what's listed on eBay — what can be pulled for a ticket or transferred" },
                 { h: "Status" },
@@ -1750,6 +2021,20 @@ function BranchSection({
                     <td className="px-2 py-1.5">
                       <input type="number" min={0} title="Quantity" value={d.quantity} onChange={(e) => setField("quantity", Number(e.target.value) || 0)} className="w-full rounded border border-white/15 bg-slate-950 px-2 py-1 text-right text-white focus:outline-none focus:border-blue-500" />
                     </td>
+                    {showCost ? (
+                      <td className="px-2 py-1.5">
+                        <input
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          title="Cost of one unit ($)"
+                          placeholder="$"
+                          value={d.unitCost ?? ""}
+                          onChange={(e) => setField("unitCost", e.target.value === "" ? null : Math.max(0, Number(e.target.value)))}
+                          className="w-full rounded border border-white/15 bg-slate-950 px-2 py-1 text-right text-white focus:outline-none focus:border-blue-500"
+                        />
+                      </td>
+                    ) : null}
                     {ebayCells}
                     <td className="px-2 py-1.5">
                       <StatusSelect value={d.status} onChange={(v) => setField("status", v)} className="w-full rounded border border-white/15 bg-slate-950 px-2 py-1 text-white focus:outline-none focus:border-blue-500" />
@@ -1823,6 +2108,11 @@ function BranchSection({
                   </td>
                   <td className="px-3 py-2">{row.manufacturer || "—"}</td>
                   <td className="px-3 py-2 text-right font-semibold">{row.quantity}</td>
+                  {showCost ? (
+                    <td className="px-3 py-2 text-right tabular-nums" title={row.unitCost != null ? `Value ${money(row.unitCost * row.quantity)}` : "No cost entered"}>
+                      {row.unitCost != null ? money(row.unitCost) : <span className="text-slate-600">—</span>}
+                    </td>
+                  ) : null}
                   {ebayCells}
                   <td className="px-3 py-2 whitespace-nowrap">
                     {row.statusAutoEbay ? (
@@ -1889,7 +2179,7 @@ function BranchSection({
                       <button
                         type="button"
                         onClick={() => onEdit(row)}
-                        disabled={!!editingRow}
+                        disabled={anyEditing}
                         className="rounded p-1 text-slate-300 hover:bg-white/10 hover:text-white disabled:opacity-40"
                         title="Edit"
                       >
@@ -1898,7 +2188,7 @@ function BranchSection({
                       <button
                         type="button"
                         onClick={() => onDelete(row)}
-                        disabled={!!editingRow}
+                        disabled={anyEditing}
                         className="rounded p-1 text-rose-300 hover:bg-rose-500/15 hover:text-rose-200 disabled:opacity-40"
                         title="Delete"
                       >
@@ -1918,6 +2208,7 @@ function BranchSection({
 
 /** One branch's used parts: what went on which ticket. Ticket numbers that are tickets in the app link to them. */
 function UsedBranchSection({
+  funnel,
   branch,
   rows,
   ticketsInApp,
@@ -1929,6 +2220,8 @@ function UsedBranchSection({
   ticketsInApp: Set<string> | null;
   onDelete: (r: TruckStockUsedRow) => void;
   busy: boolean;
+  /** Header funnel for a column (useColumnFunnels). */
+  funnel: (col: string) => React.ReactNode;
 }) {
   const units = rows.reduce((sum, r) => sum + r.quantity, 0);
   return (
@@ -1954,14 +2247,14 @@ function UsedBranchSection({
           </colgroup>
           <thead className="bg-slate-900/60 text-slate-300">
             <tr>
-              <th className="px-3 py-2 text-left">Part No</th>
-              <th className="px-3 py-2 text-left">Ticket #</th>
-              <th className="px-3 py-2 text-right">Qty</th>
-              <th className="px-3 py-2 text-left">Date Used</th>
-              <th className="px-3 py-2 text-left">Tech</th>
-              <th className="px-3 py-2 text-left">Stored At</th>
-              <th className="px-3 py-2 text-left">Description</th>
-              <th className="px-3 py-2 text-left">Notes</th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Part No{funnel("Part No")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Ticket #{funnel("Ticket #")}</span></th>
+              <th className="px-3 py-2 text-right"><span className="inline-flex items-center gap-1 w-full justify-end">Qty{funnel("Qty")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Date Used{funnel("Date Used")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Tech{funnel("Tech")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Stored At{funnel("Stored At")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Description{funnel("Description")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Notes{funnel("Notes")}</span></th>
               <th className="px-3 py-2 w-12"></th>
             </tr>
           </thead>
@@ -2016,6 +2309,7 @@ function UsedBranchSection({
 
 /** One branch's parts on tickets, waiting to be used: Back to stock if not needed. */
 function OnTicketBranchSection({
+  funnel,
   branch,
   rows,
   ticketsInApp,
@@ -2029,6 +2323,8 @@ function OnTicketBranchSection({
   onBack: (r: TruckStockOnTicketRow) => void;
   onDelete: (r: TruckStockOnTicketRow) => void;
   busy: boolean;
+  /** Header funnel for a column (useColumnFunnels). */
+  funnel: (col: string) => React.ReactNode;
 }) {
   const units = rows.reduce((sum, r) => sum + r.quantity, 0);
   return (
@@ -2055,15 +2351,15 @@ function OnTicketBranchSection({
           </colgroup>
           <thead className="bg-slate-900/60 text-slate-300">
             <tr>
-              <th className="px-3 py-2 text-left">Part No</th>
-              <th className="px-3 py-2 text-left">Ticket #</th>
-              <th className="px-3 py-2 text-right">Qty</th>
-              <th className="px-3 py-2 text-left">Request</th>
-              <th className="px-3 py-2 text-left">Date Taken</th>
-              <th className="px-3 py-2 text-left">Tech</th>
-              <th className="px-3 py-2 text-left">Stored At</th>
-              <th className="px-3 py-2 text-left">Description</th>
-              <th className="px-3 py-2 text-left">Notes</th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Part No{funnel("Part No")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Ticket #{funnel("Ticket #")}</span></th>
+              <th className="px-3 py-2 text-right"><span className="inline-flex items-center gap-1 w-full justify-end">Qty{funnel("Qty")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Request{funnel("Request")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Date Taken{funnel("Date Taken")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Tech{funnel("Tech")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Stored At{funnel("Stored At")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Description{funnel("Description")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Notes{funnel("Notes")}</span></th>
               <th className="px-3 py-2 w-36"></th>
             </tr>
           </thead>
@@ -2244,10 +2540,14 @@ function StatusQtyForm({ kind, row, onCancel, onConfirm }: { kind: TruckStockSta
   const [qty, setQty] = useState(Math.min(1, row.quantity));
   const [type, setType] = useState("");
   const [note, setNote] = useState("");
+  // Sold: an eBay sale must go in as a Shipped order on Parts Daily Report
+  // eBay (it comes off stock by itself) — marking it here too counts it twice.
+  const [soldWhere, setSoldWhere] = useState<"" | "ebay" | "other">("");
   const isReturn = kind === "return";
+  const isSold = kind === "sold";
   const label = kind === "sold" ? "Sold" : kind === "b2b" ? "B2B" : "Return";
   const qtyOk = Number.isInteger(qty) && qty >= 1 && qty <= row.quantity;
-  const canSave = qtyOk && (!isReturn || !!type);
+  const canSave = qtyOk && (!isReturn || !!type) && (!isSold || soldWhere === "other");
   const left = row.quantity - (qtyOk ? qty : 0);
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4" onClick={onCancel}>
@@ -2262,9 +2562,37 @@ function StatusQtyForm({ kind, row, onCancel, onConfirm }: { kind: TruckStockSta
           className="space-y-3 p-5 text-xs"
           onSubmit={(e) => {
             e.preventDefault();
-            if (canSave) onConfirm({ qty, ticketNo: "", reason: note.trim(), returnType: isReturn ? type : undefined });
+            if (canSave) onConfirm({ qty, ticketNo: "", reason: isSold ? ["Not eBay", note.trim()].filter(Boolean).join(" · ") : note.trim(), returnType: isReturn ? type : undefined });
           }}
         >
+          {isSold ? (
+            <div className="space-y-2 rounded-md border border-amber-400/40 bg-amber-500/10 p-3">
+              <div className="font-semibold text-amber-200">Was this sold on eBay? *</div>
+              <div className="flex flex-wrap gap-2">
+                {([["ebay", "Yes, on eBay"], ["other", "No, sold another way"]] as const).map(([v, t]) => (
+                  <button
+                    key={v}
+                    type="button"
+                    onClick={() => setSoldWhere(v)}
+                    className={`rounded border px-3 py-1.5 font-semibold ${soldWhere === v ? (v === "ebay" ? "border-amber-400 bg-amber-500/30 text-white" : "border-blue-400 bg-blue-500/30 text-white") : "border-white/15 text-slate-300 hover:bg-white/10"}`}
+                  >
+                    {t}
+                  </button>
+                ))}
+              </div>
+              {soldWhere === "ebay" ? (
+                <p className="text-amber-100">
+                  Don't mark it here. Add it as a <span className="font-semibold">Shipped</span> order on{" "}
+                  <Link to="/m/$module/$submodule" params={{ module: "parts", submodule: "part-daily-report-ebay" }} className="font-semibold text-blue-300 underline">
+                    Parts Daily Report eBay
+                  </Link>
+                  . It comes off Truck Stock and shows on Sold by itself. Marking it here too would count the sale twice.
+                </p>
+              ) : soldWhere === "" ? (
+                <p className="text-slate-400">eBay sales come off Truck Stock by themselves once the order is Shipped.</p>
+              ) : null}
+            </div>
+          ) : null}
           <label className="flex flex-col gap-1">
             <span className="text-slate-300">How many? *</span>
             <input
@@ -2328,7 +2656,7 @@ function StatusQtyForm({ kind, row, onCancel, onConfirm }: { kind: TruckStockSta
 
 /** Sold / B2B / Return tab: the units set to that status (how many), with Back to stock — and Mark Returned for a Return. */
 function StatusLinesBlock({
-  kind, lines, error, filtered, onBack, onReturned, onDelete, busy,
+  funnel, rowById, kind, lines, error, filtered, onBack, onReturned, onDelete, busy,
 }: {
   kind: TruckStockStatusLineKind;
   lines: TruckStockStatusLine[] | null;
@@ -2338,6 +2666,10 @@ function StatusLinesBlock({
   onReturned: (l: TruckStockStatusLine) => void;
   onDelete: (l: TruckStockStatusLine) => void;
   busy: boolean;
+  /** Header funnel for a column (useColumnFunnels). */
+  funnel: (col: string) => React.ReactNode;
+  /** Truck Stock rows by id — for the part's cost (profit on eBay sales). */
+  rowById: Map<string, TruckStockRow>;
 }) {
   if (lines === null) {
     return (
@@ -2352,6 +2684,12 @@ function StatusLinesBlock({
   }
   if (filtered.length === 0) return null;
   const isReturn = kind === "return";
+  const isSold = kind === "sold";
+  const ebayStatusClass = (st: string) =>
+    st === "Shipped" ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
+      : st === "Returned" || st === "Refunded" ? "border-amber-400/50 bg-amber-500/15 text-amber-200"
+        : st === "Cancelled" ? "border-rose-400/50 bg-rose-500/15 text-rose-200"
+          : "border-white/20 bg-white/5 text-slate-300";
   const stamp = (iso: string | null) => (iso ? new Date(iso).toLocaleString([], { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }) : "");
   return (
     <div className="rounded-xl border border-white/10 bg-white/5">
@@ -2364,21 +2702,27 @@ function StatusLinesBlock({
             {isReturn ? <col className="w-[11%]" /> : null}
             <col className="w-[12%]" />
             <col className="w-[8%]" />
+            {isSold ? <col className="w-[8%]" /> : null}
+            {isSold ? <col className="w-[6%]" /> : null}
+            {isSold ? <col className="w-[6%]" /> : null}
             <col />
             <col className="w-[13%]" />
             <col className="w-44" />
           </colgroup>
           <thead className="bg-slate-900/60 text-slate-300">
             <tr>
-              <th className="px-3 py-2 text-left">Branch</th>
-              <th className="px-3 py-2 text-left">Part No</th>
-              <th className="px-3 py-2 text-right">Qty</th>
-              {isReturn ? <th className="px-3 py-2 text-left">Return Type</th> : null}
-              <th className="px-3 py-2 text-left">Description</th>
-              <th className="px-3 py-2 text-left">Stored At</th>
-              <th className="px-3 py-2 text-left">Note</th>
-              <th className="px-3 py-2 text-left">Added</th>
-              <th className="px-3 py-2"></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Branch{funnel("Branch")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Part No{funnel("Part No")}</span></th>
+              <th className="px-3 py-2 text-right"><span className="inline-flex items-center gap-1 w-full justify-end">Qty{funnel("Qty")}</span></th>
+              {isReturn ? <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Return Type{funnel("Return Type")}</span></th> : null}
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Description{funnel("Description")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Stored At{funnel("Stored At")}</span></th>
+              {isSold ? <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">eBay Status{funnel("eBay Status")}</span></th> : null}
+              {isSold ? <th className="px-3 py-2 text-right" title="The eBay order's Earnings on Parts Daily Report eBay">Earnings</th> : null}
+              {isSold ? <th className="px-3 py-2 text-right" title="Earnings minus the part's Cost × Qty (Cost from the Truck Stock row)">Profit</th> : null}
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Note{funnel("Note")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Added{funnel("Added")}{funnel("Added By")}</span></th>
+              <th className="px-3 py-2 text-right"><span className="inline-flex w-full items-center justify-end gap-1">Type{funnel("Type")}</span></th>
             </tr>
           </thead>
           <tbody>
@@ -2400,6 +2744,35 @@ function StatusLinesBlock({
                     <span className="text-slate-500">—</span>
                   )}
                 </td>
+                {isSold ? (
+                  <td className="px-3 py-2">
+                    {l.ebayOrderId ? (
+                      <span
+                        className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap ${ebayStatusClass(l.ebayStatus)}`}
+                        title="The order's status right now on Parts Daily Report eBay"
+                      >
+                        {l.ebayStatus || "Not found"}
+                      </span>
+                    ) : (
+                      <span className="text-slate-500" title="Marked SOLD by hand, not from an eBay order">—</span>
+                    )}
+                  </td>
+                ) : null}
+                {isSold ? (() => {
+                  const cost = l.truckStockId ? rowById.get(l.truckStockId)?.unitCost : undefined;
+                  const profit = l.ebayEarnings !== null && cost != null ? l.ebayEarnings - cost * l.quantity : null;
+                  return (
+                    <>
+                      <td className="px-3 py-2 text-right tabular-nums text-slate-200">{l.ebayEarnings !== null ? money(l.ebayEarnings) : <span className="text-slate-600">—</span>}</td>
+                      <td
+                        className={`px-3 py-2 text-right font-semibold tabular-nums ${profit === null ? "" : profit >= 0 ? "text-emerald-300" : "text-rose-300"}`}
+                        title={profit !== null ? `${money(l.ebayEarnings ?? 0)} − ${money(cost ?? 0)} × ${l.quantity}` : l.ebayEarnings === null ? "Not an eBay sale" : "No cost on the Truck Stock row"}
+                      >
+                        {profit !== null ? money(profit) : <span className="font-normal text-slate-600">{l.ebayEarnings === null ? "—" : "no cost"}</span>}
+                      </td>
+                    </>
+                  );
+                })() : null}
                 <td className="px-3 py-2 text-slate-300">{l.notes}</td>
                 <td className="px-3 py-2 text-slate-300">
                   {stamp(l.createdAt)}
@@ -2602,7 +2975,7 @@ function TicketMoveForm({
 }
 
 /** Truck Stock's Missing list (migration 0478): what's still missing, and what was found (kept as a record). */
-function MissingList({ rows, onFound, onDelete, busy }: { rows: TruckStockMissingRow[]; onFound: (m: TruckStockMissingRow) => void; onDelete: (m: TruckStockMissingRow) => void; busy: boolean }) {
+function MissingList({ funnel, rows, onFound, onDelete, busy }: { funnel: (col: string) => React.ReactNode; rows: TruckStockMissingRow[]; onFound: (m: TruckStockMissingRow) => void; onDelete: (m: TruckStockMissingRow) => void; busy: boolean }) {
   const stamp = (iso: string | null) => (iso ? new Date(iso).toLocaleString([], { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }) : "");
   return (
     <div className="rounded-xl border border-orange-400/25 bg-white/5">
@@ -2610,14 +2983,14 @@ function MissingList({ rows, onFound, onDelete, busy }: { rows: TruckStockMissin
         <table className="w-full text-xs text-white">
           <thead className="bg-slate-900/60 text-slate-300">
             <tr>
-              <th className="px-3 py-2 text-left">Branch</th>
-              <th className="px-3 py-2 text-left">Part No</th>
-              <th className="px-3 py-2 text-right">Qty</th>
-              <th className="px-3 py-2 text-left">Description</th>
-              <th className="px-3 py-2 text-left">Stored At</th>
-              <th className="px-3 py-2 text-left">Note</th>
-              <th className="px-3 py-2 text-left">Reported</th>
-              <th className="px-3 py-2 text-left">Status</th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Branch{funnel("Branch")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Part No{funnel("Part No")}</span></th>
+              <th className="px-3 py-2 text-right"><span className="inline-flex items-center gap-1 w-full justify-end">Qty{funnel("Qty")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Description{funnel("Description")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Stored At{funnel("Stored At")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Note{funnel("Note")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Reported{funnel("Reported")}</span></th>
+              <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Status{funnel("Status")}</span></th>
               <th className="px-3 py-2 w-28"></th>
             </tr>
           </thead>
@@ -2684,6 +3057,7 @@ function MissingList({ rows, onFound, onDelete, busy }: { rows: TruckStockMissin
 }
 
 function DraftEditor({
+  showCost,
   draft,
   setDraft,
   onSave,
@@ -2697,6 +3071,7 @@ function DraftEditor({
   onCancel: () => void;
   branchOptions: string[];
   busy: boolean;
+  showCost: boolean;
 }) {
   const isEdit = !!draft.id;
   return (
@@ -2746,6 +3121,20 @@ function DraftEditor({
             className="rounded border border-white/15 bg-slate-950 px-2 py-1.5 text-white focus:outline-none focus:border-blue-500"
           />
         </label>
+        {showCost ? (
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300">Cost per unit ($)</span>
+            <input
+              type="number"
+              min={0}
+              step="0.01"
+              value={draft.unitCost ?? ""}
+              onChange={(e) => setDraft({ ...draft, unitCost: e.target.value === "" ? null : Math.max(0, Number(e.target.value)) })}
+              placeholder="Optional"
+              className="rounded border border-white/15 bg-slate-950 px-2 py-1.5 text-white focus:outline-none focus:border-blue-500"
+            />
+          </label>
+        ) : null}
         <label className="flex flex-col gap-1">
           <span className="text-slate-300">Status</span>
           <StatusSelect
@@ -3272,6 +3661,160 @@ function BranchMultiSelect({ options, value, onChange }: { options: string[]; va
               </label>
             ))}
           </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** Yes / No before a delete. Esc or clicking outside = No. */
+function DeleteConfirmDialog({ message, onAnswer }: { message: string; onAnswer: (yes: boolean) => void }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onAnswer(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onAnswer]);
+  return (
+    <div className="fixed inset-0 z-[300] flex items-center justify-center bg-black/60 p-4" onMouseDown={(e) => { if (e.target === e.currentTarget) onAnswer(false); }}>
+      <div role="alertdialog" aria-modal="true" className="w-full max-w-md rounded-xl border border-white/15 bg-slate-900 p-5 shadow-2xl">
+        <div className="mb-2 flex items-center gap-2 text-base font-semibold text-white">
+          <Trash2 className="h-4 w-4 text-rose-400" /> Delete?
+        </div>
+        <p className="whitespace-pre-line text-sm text-slate-300">{message}</p>
+        <div className="mt-5 flex justify-end gap-2">
+          <button type="button" autoFocus onClick={() => onAnswer(false)} className="rounded border border-white/15 bg-slate-800 px-4 py-1.5 text-sm font-semibold text-slate-200 hover:bg-white/10">
+            No
+          </button>
+          <button type="button" onClick={() => onAnswer(true)} className="rounded bg-rose-600 px-4 py-1.5 text-sm font-semibold text-white hover:bg-rose-700">
+            Yes, delete
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+type StockSummaryRow = { branch: string; units: number; parts: number; value: number; noCost: number; onEbay: number; soldUnits: number; soldEarnings: number; soldProfit: number; soldNoCost: number; missing: number; slow: number; slowUnits: number };
+
+/** Cards at the top of Truck Stock (follow the branch filter), with an optional per-branch table. */
+function StockSummaryCards({
+  summary, hasCost, showBranches, onToggleBranches, onView, onSlow, branchFilter, soldRange, onSoldRange, soldFrom, soldTo, onSoldFrom, onSoldTo,
+}: {
+  soldRange: string;
+  onSoldRange: (v: string) => void;
+  soldFrom: string;
+  soldTo: string;
+  onSoldFrom: (v: string) => void;
+  onSoldTo: (v: string) => void;
+  summary: { list: StockSummaryRow[]; total: StockSummaryRow; monthLabel: string };
+  hasCost: boolean;
+  showBranches: boolean;
+  onToggleBranches: () => void;
+  onView: (v: "stock" | "ebay" | "sold" | "missing") => void;
+  onSlow: () => void;
+  branchFilter: string;
+}) {
+  const t = summary.total;
+  const n = (v: number) => v.toLocaleString("en-US");
+  const scope = branchFilter ? (branchFilter.split("|").filter(Boolean).length === 1 ? branchFilter.split("|")[0] : `${branchFilter.split("|").filter(Boolean).length} branches`) : "All branches";
+  const card = (label: string, value: string, sub: string, onClick: (() => void) | null, tone: string, title?: string) => (
+    <button
+      type="button"
+      onClick={onClick ?? undefined}
+      disabled={!onClick}
+      title={title}
+      className={`flex min-w-0 flex-col items-start rounded-lg border bg-slate-950/60 px-3 py-2 text-left transition ${onClick ? "hover:bg-white/10" : "cursor-default"} ${tone}`}
+    >
+      <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">{label}</span>
+      <span className="text-lg font-bold tabular-nums text-white">{value}</span>
+      <span className="truncate text-[11px] text-slate-400">{sub}</span>
+    </button>
+  );
+  return (
+    <div className="space-y-2 rounded-xl border border-white/10 bg-white/5 p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-xs font-semibold text-slate-300">Summary · {scope}</span>
+        <div className="ml-auto flex flex-wrap items-center gap-1.5 text-xs" title="Date range for Sold (units, eBay earnings, profit). The other cards are what's there right now.">
+          <span className="text-slate-400">Sold:</span>
+          <select value={soldRange} onChange={(e) => onSoldRange(e.target.value)} className="rounded border border-white/15 bg-slate-950 px-2 py-1 text-white focus:outline-none focus:border-blue-500">
+            <option value="today">Today</option>
+            <option value="7d">Last 7 days</option>
+            <option value="30d">Last 30 days</option>
+            <option value="month">This month</option>
+            <option value="last-month">Last month</option>
+            <option value="year">This year</option>
+            <option value="all">All time</option>
+            <option value="custom">Custom…</option>
+          </select>
+          {soldRange === "custom" ? (
+            <>
+              <input type="date" value={soldFrom} onChange={(e) => onSoldFrom(e.target.value)} className="rounded border border-white/15 bg-slate-950 px-2 py-1 text-white [color-scheme:dark] focus:outline-none focus:border-blue-500" />
+              <span className="text-slate-500">to</span>
+              <input type="date" value={soldTo} onChange={(e) => onSoldTo(e.target.value)} className="rounded border border-white/15 bg-slate-950 px-2 py-1 text-white [color-scheme:dark] focus:outline-none focus:border-blue-500" />
+            </>
+          ) : null}
+        </div>
+        <button type="button" onClick={onToggleBranches} className="inline-flex items-center gap-1 text-xs text-blue-300 hover:underline">
+          {showBranches ? "Hide" : "Show"} by branch
+          <ChevronDown className={`h-3 w-3 transition ${showBranches ? "rotate-180" : ""}`} />
+        </button>
+      </div>
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+        {card("On the shelf · now", `${n(t.units)} units`, `${n(t.parts)} part rows (IN STOCK + EBAY)`, () => onView("stock"), "border-white/10")}
+        {card(
+          "Stock value · now",
+          hasCost ? money(t.value) : "—",
+          hasCost ? (t.noCost ? `${n(t.noCost)} rows have no cost yet` : "Qty × Cost") : "Needs migration 0504",
+          null,
+          "border-white/10",
+          hasCost ? "Qty × Cost per unit, for rows with a cost entered" : "Run migration 0504 to add Cost",
+        )}
+        {card("On eBay · now", `${n(t.onEbay)} units`, "Listed on Parts Daily Report eBay", () => onView("ebay"), "border-violet-400/30")}
+        {card(
+          `Sold · ${summary.monthLabel}`,
+          `${n(t.soldUnits)} units`,
+          t.soldEarnings ? `${money(t.soldEarnings)} eBay earnings${hasCost && t.soldProfit ? ` · ${money(t.soldProfit)} profit` : ""}` : "No eBay earnings yet",
+          () => onView("sold"),
+          "border-emerald-400/30",
+          hasCost && t.soldNoCost ? `Profit leaves out ${t.soldNoCost} sale(s) whose part has no cost` : undefined,
+        )}
+        {card("Missing · now", `${n(t.missing)} units`, "Open, not found yet", () => onView("missing"), t.missing ? "border-orange-400/40" : "border-white/10")}
+        {card("Slow parts · now", `${n(t.slowUnits)} units`, `${n(t.slow)} rows: 90+ days, not on eBay`, onSlow, t.slow ? "border-amber-400/40" : "border-white/10", "Click to list them: on the shelf 90+ days and not listed on eBay")}
+      </div>
+      {showBranches ? (
+        <div className="overflow-x-auto rounded-lg border border-white/10">
+          <table className="w-full min-w-[820px] text-xs text-white">
+            <thead className="bg-slate-900/60 text-slate-300">
+              <tr>
+                <th className="px-3 py-1.5 text-left">Branch</th>
+                <th className="px-3 py-1.5 text-right">Units</th>
+                <th className="px-3 py-1.5 text-right">Part rows</th>
+                {hasCost ? <th className="px-3 py-1.5 text-right">Value</th> : null}
+                <th className="px-3 py-1.5 text-right">On eBay</th>
+                <th className="px-3 py-1.5 text-right">Sold ({summary.monthLabel})</th>
+                <th className="px-3 py-1.5 text-right">eBay earnings</th>
+                {hasCost ? <th className="px-3 py-1.5 text-right">Profit</th> : null}
+                <th className="px-3 py-1.5 text-right">Missing</th>
+                <th className="px-3 py-1.5 text-right">Slow (units)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {[...summary.list, t].map((g) => (
+                <tr key={g.branch} className={`border-t border-white/5 ${g === t ? "bg-white/5 font-semibold" : "hover:bg-white/5"}`}>
+                  <td className="px-3 py-1.5">{g === t ? "Total" : g.branch}</td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">{n(g.units)}</td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">{n(g.parts)}</td>
+                  {hasCost ? <td className="px-3 py-1.5 text-right tabular-nums">{money(g.value)}</td> : null}
+                  <td className="px-3 py-1.5 text-right tabular-nums">{n(g.onEbay)}</td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">{n(g.soldUnits)}</td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">{money(g.soldEarnings)}</td>
+                  {hasCost ? <td className={`px-3 py-1.5 text-right tabular-nums ${g.soldProfit < 0 ? "text-rose-300" : ""}`}>{money(g.soldProfit)}</td> : null}
+                  <td className={`px-3 py-1.5 text-right tabular-nums ${g.missing ? "text-orange-300" : ""}`}>{n(g.missing)}</td>
+                  <td className={`px-3 py-1.5 text-right tabular-nums ${g.slowUnits ? "text-amber-300" : ""}`}>{n(g.slowUnits)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       ) : null}
     </div>
