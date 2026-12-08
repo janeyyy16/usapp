@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 vi.mock("./supabase/client", () => ({ supabase: {} }));
 import { flashTripDates } from "./supabase/myPerformance";
 import {
-  flashAvgPoints, gradeScaleFor, GRADERS, LETTER_META, pointsRangeText, shortFlashAvg, shortPoints, usesFlashScoring, type ShortRowInput,
+  flashAvgPoints, gradeScaleFor, GRADERS, LETTER_META, pointsRangeText, shortFlashAvg, shortPoints, shortPointsBreakdown, usesFlashScoring, type ShortRowInput,
 } from "@/components/techPerformanceGrading";
 
 const NEW = "2026-11-08"; // first pay period with the new points
@@ -73,5 +73,27 @@ describe("flashTripDates", () => {
       ["2026-10-25", "2026-10-26", "2026-10-27", "2026-10-28", "2026-11-06", "2026-11-07"],
     );
     expect(flashTripDates(trips, "c", "2026-10-25", "2026-11-07").size).toBe(0);
+  });
+});
+
+describe("points breakdown (hover on Points)", () => {
+  const cases: ShortRowInput[] = [
+    base,
+    withTickets(6),
+    withTickets(4.5, { redoCount: 6, hoursWorked: 130, miles: 2600, timecardIssueCount: 2, flashTicketCount: 26, flashDaysWorked: 4 }),
+    withTickets(3, { majorTicketCount: 2, daysWorked: 8, hoursWorked: 105, miles: 900, damageAssessmentCount: 3, missedClockInCount: 2 }),
+  ];
+  it("adds up to Points, before and after the 11/08 cut-off", () => {
+    for (const r of cases) for (const start of [OLD, NEW]) {
+      const parts = shortPointsBreakdown(r, start);
+      expect(parts.reduce((s, p) => s + p.points, 0)).toBe(shortPoints(r, start));
+    }
+  });
+  it("lists Flash Tech Avg only from the 11/08 pay period, with its own points", () => {
+    const r = cases[2];
+    expect(shortPointsBreakdown(r, OLD).map((p) => p.label)).not.toContain("Flash Tech Avg");
+    const flash = shortPointsBreakdown(r, NEW).find((p) => p.label === "Flash Tech Avg")!;
+    expect(flash).toMatchObject({ value: "6.5", points: flashAvgPoints(6.5) });
+    expect(shortPointsBreakdown(base, NEW).find((p) => p.label === "Flash Tech Avg")).toMatchObject({ value: "—", points: 0, grade: null });
   });
 });

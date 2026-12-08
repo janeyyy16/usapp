@@ -88,8 +88,9 @@ import { getCorrectionsInRange } from "@/lib/supabase/timecardCorrections";
 import { getClockInMeetingsInRange } from "@/lib/supabase/clockInMeetings";
 import { getFlashTripSpans, flashTripDates } from "@/lib/supabase/myPerformance";
 import {
-  FIRST_PAY_PERIOD, payPeriodsThrough, fmtPayDate, shortTotalTicket, shortRedoPct, shortDailyAvg, shortFlashAvg, flashAvgPoints, FLASH_AVG_SCALE, shortAvgHours, shortAvgMiles, shortErrorCount, fmtRedoPct, Grade, GRADE_META, GRADE_ORDER, GRADE_HEX, gradeAtLeast, GRADERS, GRADE_POINTS, CAPPED_GRADE_POINTS, AVG_HOURS_POINTS, AVG_MILES_POINTS, ShortRowInput, shortPoints, LetterGrade, LETTER_GRADES, letterGrade, LETTER_META, gradeName, GradeMedal, fmtPoints, gradeScaleFor, usesFlashScoring, pointsRangeText, GradePill,
+  FIRST_PAY_PERIOD, payPeriodsThrough, fmtPayDate, shortPointsBreakdown, type PointsPart, shortTotalTicket, shortRedoPct, shortDailyAvg, shortFlashAvg, flashAvgPoints, FLASH_AVG_SCALE, shortAvgHours, shortAvgMiles, shortErrorCount, fmtRedoPct, Grade, GRADE_META, GRADE_ORDER, GRADE_HEX, gradeAtLeast, GRADERS, GRADE_POINTS, CAPPED_GRADE_POINTS, AVG_HOURS_POINTS, AVG_MILES_POINTS, ShortRowInput, shortPoints, LetterGrade, LETTER_GRADES, letterGrade, LETTER_META, gradeName, GradeMedal, fmtPoints, gradeScaleFor, usesFlashScoring, pointsRangeText, GradePill,
 } from "@/components/techPerformanceGrading";
+import { Tooltip as UiTooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { getCsrTeamComposition, type CsrTeamComposition } from "@/lib/supabase/csrTeams";
 import { visibleAttendanceProfileIds } from "@/lib/notifyRouting";
 import { TECHNICIAN_PAY_ROLES, normalizeRole, isMealAlwaysPaidRole, isFinanceRole, isCompanySuperAdminRole, anyHeldRoleIn } from "@/lib/roleLabels";
@@ -2550,7 +2551,9 @@ export function TechnicianPerformanceReport({ mod }: { mod: ModuleDef; sub: SubM
                                   </span>
                                 </td>
                                 <td className="px-3 py-1.5 text-right">
-                                  <span className="inline-flex justify-end min-w-[2.5rem] rounded-md bg-white/10 px-2 py-0.5 tabular-nums font-bold">{points}</span>
+                                  <PointsBreakdownTip name={r.name} total={points} parts={shortPointsBreakdown(r, gradedPeriodStart)}>
+                                    <span tabIndex={0} className="inline-flex justify-end min-w-[2.5rem] cursor-help rounded-md bg-white/10 px-2 py-0.5 tabular-nums font-bold hover:bg-white/20 focus:outline-none focus:ring-1 focus:ring-blue-400">{points}</span>
+                                  </PointsBreakdownTip>
                                 </td>
                                 {gradedTd(GRADERS.dailyAvg(dailyAvg), fmt1(dailyAvg))}
                                 {flashScored && (
@@ -3125,5 +3128,48 @@ function TechDetailPanel({
         </div>
       </div>
     </div>
+  );
+}
+
+/** Hover / focus on Points: each scored factor, its value and grade, and the points it adds — they sum to the total. */
+function PointsBreakdownTip({ name, total, parts, children }: { name: string; total: number; parts: PointsPart[]; children: ReactNode }) {
+  const pts = (p: number) => (p > 0 ? `+${p}` : p < 0 ? `−${-p}` : "0");
+  return (
+    <TooltipProvider delayDuration={120}>
+      <UiTooltip>
+        <TooltipTrigger asChild>{children}</TooltipTrigger>
+        <TooltipContent side="left" align="start" className="w-72 border border-white/10 bg-slate-900 p-0 text-left text-slate-100 shadow-xl">
+          <div className="border-b border-white/10 px-3 py-2">
+            <p className="text-[10px] uppercase tracking-wide text-slate-400">Points breakdown</p>
+            <p className="truncate text-sm font-semibold">{name}</p>
+          </div>
+          <table className="w-full text-[11px]">
+            <tbody>
+              {parts.map((p) => (
+                <tr key={p.label} className="border-b border-white/5">
+                  <td className="px-3 py-1 text-slate-300">{p.label}</td>
+                  <td className="px-1 py-1 text-right tabular-nums text-slate-200">{p.value}</td>
+                  <td className="px-1 py-1">
+                    {p.grade ? (
+                      <span className="inline-flex items-center gap-1 whitespace-nowrap text-slate-300">
+                        <span className={`h-1.5 w-1.5 rounded-full ${GRADE_META[p.grade].dot}`} />
+                        {GRADE_META[p.grade].label}
+                      </span>
+                    ) : (
+                      <span className="text-slate-500">—</span>
+                    )}
+                  </td>
+                  <td className={`px-3 py-1 text-right font-semibold tabular-nums ${p.points > 0 ? "text-emerald-300" : p.points < 0 ? "text-rose-300" : "text-slate-500"}`}>{pts(p.points)}</td>
+                </tr>
+              ))}
+              <tr className="bg-white/5 font-semibold">
+                <td className="px-3 py-1.5" colSpan={3}>Total · {gradeName(letterGrade(total))}</td>
+                <td className="px-3 py-1.5 text-right tabular-nums">{total}</td>
+              </tr>
+            </tbody>
+          </table>
+        </TooltipContent>
+      </UiTooltip>
+    </TooltipProvider>
   );
 }

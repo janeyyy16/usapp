@@ -128,19 +128,45 @@ export type ShortRowInput = {
   timecardIssueCount: number; damageAssessmentCount: number; missedClockInCount: number;
   flashTicketCount: number; flashDaysWorked: number;
 };
-/** `periodStart` = the first day of the pay period (or range) being graded — it decides which points apply. */
-export const shortPoints = (r: ShortRowInput, periodStart: string): number => {
-  const pts = (g: Grade | null, table: Record<Grade, number>) => (g ? table[g] : 0);
+/** One scored factor of Points: what it shows, its grade, and the points it adds. */
+export interface PointsPart {
+  label: string;
+  value: string;
+  grade: Grade | null;
+  points: number;
+}
+/**
+ * Points, factor by factor (the hover breakdown on the Points column) —
+ * shortPoints is the sum of these, so the two always agree.
+ * `periodStart` = the first day of the pay period (or range) being graded — it decides which points apply.
+ */
+export const shortPointsBreakdown = (r: ShortRowInput, periodStart: string): PointsPart[] => {
   const flash = usesFlashScoring(periodStart);
-  return pts(GRADERS.dailyAvg(shortDailyAvg(r)), flash ? DAILY_AVG_POINTS : GRADE_POINTS)
-    + pts(GRADERS.totalTicket(shortTotalTicket(r)), GRADE_POINTS)
-    + pts(GRADERS.redoPct(shortRedoPct(r)), CAPPED_GRADE_POINTS)
-    + pts(GRADERS.workingDays(r.daysWorked), CAPPED_GRADE_POINTS)
-    + pts(GRADERS.avgHours(shortAvgHours(r)), AVG_HOURS_POINTS)
-    + pts(GRADERS.avgMiles(shortAvgMiles(r)), AVG_MILES_POINTS)
-    + pts(GRADERS.errorCount(shortErrorCount(r)), ERROR_COUNT_POINTS)
-    + (flash ? flashAvgPoints(shortFlashAvg(r)) : 0);
+  const part = (label: string, value: string, grade: Grade | null, table: Record<Grade, number>): PointsPart => ({ label, value, grade, points: grade ? table[grade] : 0 });
+  const daily = shortDailyAvg(r);
+  const total = shortTotalTicket(r);
+  const redo = shortRedoPct(r);
+  const hours = shortAvgHours(r);
+  const miles = shortAvgMiles(r);
+  const errors = shortErrorCount(r);
+  const parts: PointsPart[] = [part("Average Tickets", fmt1(daily), GRADERS.dailyAvg(daily), flash ? DAILY_AVG_POINTS : GRADE_POINTS)];
+  if (flash) {
+    const fa = shortFlashAvg(r);
+    parts.push({ label: "Flash Tech Avg", value: fa == null ? "—" : fmt1(fa), grade: GRADERS.flashAvg(fa), points: flashAvgPoints(fa) });
+  }
+  parts.push(
+    part("Total Ticket", String(total), GRADERS.totalTicket(total), GRADE_POINTS),
+    part("Redo %", fmtRedoPct(redo), GRADERS.redoPct(redo), CAPPED_GRADE_POINTS),
+    part("Working Days", String(r.daysWorked), GRADERS.workingDays(r.daysWorked), CAPPED_GRADE_POINTS),
+    part("Average Hours", fmt1(hours), GRADERS.avgHours(hours), AVG_HOURS_POINTS),
+    part("Average Mileage", fmt1(miles), GRADERS.avgMiles(miles), AVG_MILES_POINTS),
+    part("Error Count", String(errors), GRADERS.errorCount(errors), ERROR_COUNT_POINTS),
+  );
+  return parts;
 };
+/** `periodStart` = the first day of the pay period (or range) being graded — it decides which points apply. */
+export const shortPoints = (r: ShortRowInput, periodStart: string): number =>
+  shortPointsBreakdown(r, periodStart).reduce((sum, p) => sum + p.points, 0);
 export const pointsRangeText = (periodStart: string) => (usesFlashScoring(periodStart) ? "−6 to 18" : "−7 to 12");
 // Grade from Points: Master 11 or more, Expert 10, Advanced 9, Proficient 8,
 // Competent 7, Developing 5–6, Needs Attention 4 or less — shown as medals
