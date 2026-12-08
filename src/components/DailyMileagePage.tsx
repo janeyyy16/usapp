@@ -36,7 +36,7 @@ import { TableSkeleton } from "@/components/ui-kit/TableSkeleton";
 import { getCompanyUsersLite, type ProfileRow } from "@/lib/supabase/users";
 import { getCompanyCarIqHistory, carIqEntryEffectiveOn, type CarIqHistoryEntry } from "@/lib/supabase/carIqHistory";
 import { getCarIqMileageRateHistory, carIqRatesOn, type CarIqMileageRateEntry } from "@/lib/supabase/companySettings";
-import { CAR_IQ_MILEAGE_RATE_WITH, CAR_IQ_MILEAGE_RATE_WITHOUT, hasAnyTechnicianPayRole } from "@/lib/roleLabels";
+import { CAR_IQ_MILEAGE_RATE_WITH, CAR_IQ_MILEAGE_RATE_WITHOUT, hasAnyTechnicianPayRole, paysAsTechnician } from "@/lib/roleLabels";
 import { listPayPeriods, payPeriodContaining, type PayPeriod } from "@/lib/payPeriods";
 import { isPhBranch } from "@/lib/staffFormChecklist";
 import { addDaysISO, todayISO } from "@/lib/localDate";
@@ -232,15 +232,16 @@ export function DailyMileagePage({ mod, sub }: Props) {
     return map;
   }, [trips]);
 
-  // Technicians (any technician pay role, main or extra) who are active, plus
-  // anyone — e.g. since deactivated — who already has trips in this period.
+  // Technicians by MAIN role who are active (an extra technician role is
+  // often just system access), plus anyone — e.g. since deactivated, or an
+  // office person with a real extra technician role — who already has trips.
   // PH staff are left out like payroll leaves them out (getsTechPortion):
   // there are no PH field technicians, so a technician-tier extra role there
   // is an access grant (Alyssa Diones: Parts Manager + Branch Manager).
   const techs = useMemo(() => {
     const withMiles = new Set(trips.map((r) => r.profileId));
     return people
-      .filter((p) => (p.is_active !== false && !isPhBranch(p) && hasAnyTechnicianPayRole(p.role, p.extra_roles)) || withMiles.has(p.id))
+      .filter((p) => (p.is_active !== false && !isPhBranch(p) && paysAsTechnician(p.role)) || withMiles.has(p.id))
       .map((p) => ({ id: p.id, name: p.display_name || p.email || "—", branch: p.assigned_branch || "", active: p.is_active !== false }))
       .sort((a, b) => a.name.localeCompare(b.name));
   }, [people, trips]);
