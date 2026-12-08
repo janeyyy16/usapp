@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildWarrantyCompanies, daysOpen, formatBranchAddress, warrantyCompanyKey, type WarrantyTicketRow } from "./warrantyBranches";
+import { buildWarrantyCompanies, daysOpen, formatBranchAddress, warrantyCompanyKey, warrantyTicketStats, WARRANTY_STATS_OTHER, WARRANTY_STATS_NO_BRANCH, type WarrantyTicketRow } from "./warrantyBranches";
 
 const row = (p: Partial<WarrantyTicketRow> & { ticketNo: string }): WarrantyTicketRow => ({
   source: "SQUARE TRADE",
@@ -113,5 +113,42 @@ describe("daysOpen", () => {
     expect(daysOpen("2026-11-21T12:00:00Z", now)).toBe(10);
     expect(daysOpen("2026-12-02T12:00:00Z", now)).toBe(0);
     expect(daysOpen("", now)).toBe(0);
+  });
+});
+
+describe("warrantyTicketStats", () => {
+  const rows = [
+    row({ ticketNo: "S1", location: "Atlanta", createdAt: "2026-11-02T15:00:00Z" }),
+    row({ ticketNo: "S2", location: "Atlanta", createdAt: "2026-11-02T20:00:00Z" }),
+    row({ ticketNo: "S2", location: "Atlanta", createdAt: "2026-11-02T20:00:00Z" }), // same ticket twice
+    row({ ticketNo: "S3", location: "Jackson,MS", createdAt: "2026-11-03T15:00:00Z" }),
+    row({ ticketNo: "S4", location: "Jackson, MS", createdAt: "2026-12-01T15:00:00Z" }),
+    row({ ticketNo: "S5", location: "", createdAt: "2026-12-01T15:00:00Z" }),
+    row({ ticketNo: "G1", source: "GE", location: "Atlanta", createdAt: "2026-11-02T15:00:00Z" }),
+    row({ ticketNo: "S6", location: "Atlanta", createdAt: "2026-10-31T15:00:00Z" }), // before the range
+  ];
+
+  it("counts the picked company's tickets per day, by branch, with every day listed", () => {
+    const s = warrantyTicketStats(rows, "SQUARE TRADE", "daily", "2026-11-01", "2026-11-04");
+    expect(s.points.map((p) => p.label)).toEqual(["11/01", "11/02", "11/03", "11/04"]);
+    expect(s.points.map((p) => p.TOTAL)).toEqual([0, 2, 1, 0]);
+    expect(s.lines.map((l) => [l.label, l.total])).toEqual([["Atlanta", 2], ["Jackson, MS", 1]]);
+    expect(s.total).toBe(3);
+  });
+
+  it("counts per month, keeps one Jackson, MS line and a No branch line", () => {
+    const s = warrantyTicketStats(rows, "SQUARE TRADE", "monthly", "2026-11-01", "2026-12-31");
+    expect(s.points.map((p) => [p.label, p.TOTAL])).toEqual([["Nov 2026", 3], ["Dec 2026", 2]]);
+    const jackson = s.lines.find((l) => l.label === "Jackson, MS")!;
+    expect(jackson.total).toBe(2);
+    expect(s.lines.find((l) => l.key === WARRANTY_STATS_NO_BRANCH)?.total).toBe(1);
+  });
+
+  it("adds the quieter branches up into Other branches", () => {
+    const many = ["Atlanta", "Atlanta", "Atlanta", "Memphis", "Memphis", "Mobile", "Tampa"].map((location, i) => row({ ticketNo: `M${i}`, location, createdAt: "2026-11-05T15:00:00Z" }));
+    const s = warrantyTicketStats(many, "SQUARE TRADE", "daily", "2026-11-05", "2026-11-05", 3);
+    expect(s.lines.map((l) => [l.key === WARRANTY_STATS_OTHER ? "other" : l.label, l.total])).toEqual([["Atlanta", 3], ["Memphis", 2], ["other", 2]]);
+    expect(s.points[0][WARRANTY_STATS_OTHER]).toBe(2);
+    expect(s.points[0].TOTAL).toBe(7);
   });
 });

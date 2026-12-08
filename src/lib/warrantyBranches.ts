@@ -168,3 +168,101 @@ export function formatBranchAddress(l: { address1?: string; address2?: string; c
     .filter(Boolean)
     .join(", ");
 }
+
+// ── Ticket Statistics (Daily / Monthly) for one company ────────────────────
+
+export type WarrantyStatMode = "daily" | "monthly";
+/** Branches past the busiest few are added up into one line. */
+export const WARRANTY_STATS_OTHER = "__other";
+export const WARRANTY_STATS_NO_BRANCH = "__none";
+
+export interface WarrantyStatLine {
+  key: string;
+  label: string;
+  /** Tickets on this line in the whole range. */
+  total: number;
+}
+
+export interface WarrantyStats {
+  /** One per day / month in the range: { bucket, label, TOTAL, [line key]: count }. */
+  points: Array<Record<string, string | number>>;
+  /** Busiest branches first, then "Other branches" (if any). */
+  lines: WarrantyStatLine[];
+  total: number;
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const nextDay = (iso: string) => {
+  const [y, m, d] = iso.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
+};
+const nextMonth = (ym: string) => {
+  const [y, m] = ym.split("-").map(Number);
+  return m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, "0")}`;
+};
+
+/** The company key a ticket belongs to (same merge as the picker). */
+export const warrantyCompanyOf = (r: Pick<WarrantyTicketRow, "source" | "ticketNo" | "sourceEdited">) =>
+  warrantyCompanyKey(resolveTicketSource(r.source, r.ticketNo, r.sourceEdited));
+
+/**
+ * One company's tickets per day or month, by branch, for the chart. A ticket
+ * counts on its Posting date (created_at's date, as Ticket List and Overall
+ * Status count it), between `start` and `end` (YYYY-MM-DD, inclusive). Every
+ * day / month in the range is listed, 0 when nothing came in. The busiest
+ * `maxLines` branches get their own line; the rest are "Other branches".
+ */
+export function warrantyTicketStats(
+  rows: WarrantyTicketRow[],
+  companyKey: string,
+  mode: WarrantyStatMode,
+  start: string,
+  end: string,
+  maxLines = 8,
+): WarrantyStats {
+  const seen = new Set<string>();
+  const tickets: { day: string; line: string; label: string }[] = [];
+  for (const r of rows) {
+    const day = (r.createdAt || "").slice(0, 10);
+    if (!day || day < start || day > end || seen.has(r.ticketNo)) continue;
+    if (warrantyCompanyOf(r) !== companyKey) continue;
+    seen.add(r.ticketNo);
+    const key = branchMatchKey(r.location);
+    tickets.push({ day, line: key || WARRANTY_STATS_NO_BRANCH, label: key ? branchLabel(r.location) : "No branch" });
+  }
+
+  const totals = new Map<string, { label: string; total: number }>();
+  for (const t of tickets) {
+    const cur = totals.get(t.line);
+    if (cur) cur.total++;
+    else totals.set(t.line, { label: t.label, total: 1 });
+  }
+  const ranked = [...totals.entries()].sort((a, b) => b[1].total - a[1].total || a[1].label.localeCompare(b[1].label));
+  const own = ranked.length > maxLines ? ranked.slice(0, maxLines - 1) : ranked;
+  const ownKeys = new Set(own.map(([k]) => k));
+  const lines: WarrantyStatLine[] = own.map(([key, v]) => ({ key, label: v.label, total: v.total }));
+  const otherTotal = ranked.filter(([k]) => !ownKeys.has(k)).reduce((s, [, v]) => s + v.total, 0);
+  if (otherTotal > 0) lines.push({ key: WARRANTY_STATS_OTHER, label: `${ranked.length - own.length} other branches`, total: otherTotal });
+
+  const bucketOf = (day: string) => (mode === "daily" ? day : day.slice(0, 7));
+  const points = new Map<string, Record<string, string | number>>();
+  const empty = (bucket: string): Record<string, string | number> => {
+    const p: Record<string, string | number> = {
+      bucket,
+      label: mode === "daily" ? `${bucket.slice(5, 7)}/${bucket.slice(8, 10)}` : `${MONTHS[Number(bucket.slice(5, 7)) - 1]} ${bucket.slice(0, 4)}`,
+      TOTAL: 0,
+    };
+    for (const l of lines) p[l.key] = 0;
+    return p;
+  };
+  if (mode === "daily") for (let d = start; d <= end; d = nextDay(d)) points.set(d, empty(d));
+  else for (let m = start.slice(0, 7); m <= end.slice(0, 7); m = nextMonth(m)) points.set(m, empty(m));
+  for (const t of tickets) {
+    const p = points.get(bucketOf(t.day));
+    if (!p) continue;
+    p.TOTAL = Number(p.TOTAL) + 1;
+    const line = ownKeys.has(t.line) ? t.line : WARRANTY_STATS_OTHER;
+    p[line] = Number(p[line] ?? 0) + 1;
+  }
+  return { points: [...points.values()], lines, total: tickets.length };
+}

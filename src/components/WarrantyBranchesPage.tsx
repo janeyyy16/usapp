@@ -6,6 +6,7 @@
  * the company's tickets open; nothing to keep up by hand.
  */
 import { Fragment, useEffect, useMemo, useState } from "react";
+import { WarrantyTicketStatsChart } from "@/components/WarrantyTicketStatsChart";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { ChevronDown, ChevronLeft, ChevronRight, Download, RefreshCw } from "lucide-react";
 import type { ModuleDef, SubModuleDef } from "@/lib/modules";
@@ -252,6 +253,12 @@ export function WarrantyBranchesPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
 
             {company && (
               <>
+                <WarrantyTicketStatsChart
+                  companyKey={company.key}
+                  companyLabel={company.label}
+                  seedRows={recentLoading || recentError ? null : recentRows}
+                  seedDays={RECENT_DAYS}
+                />
                 <section className="mb-3 rounded-xl border border-white/10 bg-white/5">
                   <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-white/10 px-3 py-2">
                     <h2 className="text-sm font-semibold">
