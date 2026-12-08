@@ -54,7 +54,7 @@ import { supabase } from "@/lib/supabase/client";
 import { EmployeePayrollDetailModal } from "@/components/EmployeePayrollDetailModal";
 import { getRepairStatuses, type RepairStatus } from "@/lib/supabase/repairStatuses";
 import { TicketColumnFilter } from "@/components/TicketColumnFilter";
-import { getRoleDepartmentBreakdown, normalizeRole, ROLE_LABELS, TECHNICIAN_PAY_ROLES, hasAnyTechnicianPayRole, isMealAlwaysPaidRole, usesFlatWeeklyOvertimeThreshold, isCarIqEligible, mileageRateForCarIq, CAR_IQ_MILEAGE_RATE_WITH, CAR_IQ_MILEAGE_RATE_WITHOUT, isTechScopeSubject, isTechScopedViewer, isSuperAdminRole } from "@/lib/roleLabels";
+import { getRoleDepartmentBreakdown, normalizeRole, ROLE_LABELS, TECHNICIAN_PAY_ROLES, paysAsTechnician, isMealAlwaysPaidRole, usesFlatWeeklyOvertimeThreshold, isCarIqEligible, mileageRateForCarIq, CAR_IQ_MILEAGE_RATE_WITH, CAR_IQ_MILEAGE_RATE_WITHOUT, isTechScopeSubject, isTechScopedViewer, isSuperAdminRole } from "@/lib/roleLabels";
 import { getCompanyCarIqHistory, addCarIqHistoryEntry, updateCarIqHistoryEffectiveDate, carIqEntryEffectiveOn, carIqSwitchDatesInRange, type CarIqHistoryEntry } from "@/lib/supabase/carIqHistory";
 import { getCarIqMileageRateHistory, addCarIqMileageRate, deleteCarIqMileageRate, carIqRatesOn, carIqRateChangeDatesInRange, CAR_IQ_RATE_HISTORY_START, type CarIqMileageRateEntry } from "@/lib/supabase/companySettings";
 import { calcWorkedHours, getMyProfileSchedule, resolveScheduledNetHours, computeMealTimeCredit, computeScheduledDutyHours, getAttendanceForRange, startOfWeekSunday, splitRegularOvertimeWeekly, addDaysISO, CSR_WEEKLY_OVERTIME_THRESHOLD } from "@/lib/supabase/timecards";
@@ -2508,7 +2508,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
   const payrollCalc = useMemo(() => {
     const hasHourlyEntry = new Set(salaryEntries.filter((se) => se.compensation_type === "hourly").map((se) => se.profile_id));
     const fixedIsGuaranteeFor = new Set(
-      employees.filter((e) => hasHourlyEntry.has(e.id) && hasAnyTechnicianPayRole(e.role, e.extraRoles)).map((e) => e.id)
+      employees.filter((e) => hasHourlyEntry.has(e.id) && paysAsTechnician(e.role)).map((e) => e.id)
     );
     const rateEntries = salaryEntries.filter((se) => !(se.compensation_type === "fixed" && fixedIsGuaranteeFor.has(se.profile_id)));
     const latestCompMap = new Map<string, SalaryEntry>();
@@ -2590,7 +2590,9 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
     // weekly split so they cannot create overtime. PTO/work dates take precedence.
     for (const emp of employees) {
       // Holiday pay settings apply to office payroll only; technician pay is unchanged.
-      if (hasAnyTechnicianPayRole(emp.role, emp.extraRoles)) continue;
+      // Primary role decides: an extra technician-tier role (e.g. Parts Manager +
+      // Branch Manager) doesn't take away office holiday pay.
+      if (paysAsTechnician(emp.role)) continue;
       const daily = dailyHoursByEmployeeId.get(emp.id) ?? [];
       const credited = [...daily.filter((d) => d.regular + d.overtime > 0.0005).map((d) => d.date),
         ...timecardEntries.filter((e) => e.profile_id === emp.id && !!e.check_in).map((e) => e.work_date)];
@@ -2708,7 +2710,12 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
     // Marquez: Technical Support Manager + Tech Manager / Technician) only got
     // a duplicate row that re-paid his salary (9/27–10/10: saved twice,
     // $576.92 + $576.92).
-    const getsTechPortion = (emp: SupabaseEmployee) => emp.country !== "PH" && (isTechRole(emp) || hasSecondaryTechRole(emp));
+    // An extra technician role is often just for system access, so it only
+    // adds a technician pay row when the person actually has tech work this
+    // period (tickets, carryovers, saved manual/mileage row or custom lines).
+    const hasTechWork = (emp: SupabaseEmployee) =>
+      techGrossByProfile.has(emp.id) || techCarryoverByProfile.has(emp.id) || techManualByProfile.has(emp.id) || techCustomItemsByProfile.has(emp.id);
+    const getsTechPortion = (emp: SupabaseEmployee) => emp.country !== "PH" && (isTechRole(emp) || (hasSecondaryTechRole(emp) && hasTechWork(emp)));
 
     // Rate lookup: an exact (repair_type, branch) match wins; otherwise fall
     // back to that repair_type's "All Branches" rate; otherwise the branch's

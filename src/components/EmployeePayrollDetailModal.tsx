@@ -13,7 +13,7 @@ import { useAuth } from "@/lib/auth";
 import type { OvertimeDisplay } from "@/lib/techOvertimeDisplay";
 import { getTimecardResets, undoTimecardReset, deleteEntry, type TimecardReset } from "@/lib/supabase/timecards";
 import { getAttendanceForRange, saveEntry, getProfileIdByFirebaseUid, computeScheduledDutyHours, computeMealTimeCredit, startOfWeekSunday, splitRegularOvertimeWeekly, CSR_WEEKLY_OVERTIME_THRESHOLD, hoursDiff, MEAL_ALWAYS_PAID_DEFAULT_HOURS, type AttendanceRow } from "@/lib/supabase/timecards";
-import { isMealAlwaysPaidRole, usesFlatWeeklyOvertimeThreshold, hasAnyTechnicianPayRole } from "@/lib/roleLabels";
+import { isMealAlwaysPaidRole, usesFlatWeeklyOvertimeThreshold, paysAsTechnician } from "@/lib/roleLabels";
 import { getCompanyHolidaysInRange } from "@/lib/supabase/companyHolidays";
 import { getPendingCorrectionsInRange, getApprovedCorrectionsForProfile, type TimecardCorrectionRow } from "@/lib/supabase/timecardCorrections";
 import { attendanceCodeFor, correctionApproverId, autoClockOutInfo, ATTENDANCE_CODE_CLASS, ATTENDANCE_CODE_LABEL, editStampsCorrection } from "@/lib/attendanceStatusCode";
@@ -841,7 +841,8 @@ export function EmployeePayrollDetailModal({
   // Technician-tier with an hourly rate on file: a Fixed Salary entry is a
   // guaranteed minimum, not their pay (fixedSalaryIsGuarantee, salary.ts) —
   // every rate lookup reads rateHistory, which leaves those entries out.
-  const isTechnicianTier = hasAnyTechnicianPayRole(role, extraRoles);
+  // Pay follows the MAIN role only — extra roles are often just access (see paysAsTechnician).
+  const isTechnicianTier = paysAsTechnician(role);
   const fixedIsGuarantee = useMemo(() => fixedSalaryIsGuarantee(history, isTechnicianTier), [history, isTechnicianTier]);
   const rateHistory = useMemo(() => payRateHistory(history, isTechnicianTier), [history, isTechnicianTier]);
   const currentGuarantee = useMemo(() => guaranteeEffectiveOn(history, isTechnicianTier, rangeEnd), [history, isTechnicianTier, rangeEnd]);
@@ -1167,7 +1168,7 @@ export function EmployeePayrollDetailModal({
     // their role happens to be one of the technician-pay-tier roles
     // (Branch/Senior Branch Manager, Tech Manager, etc.) that would trigger
     // this for a US employee in the same role.
-    if (!isFixed && !isPhPayroll && hasAnyTechnicianPayRole(role, extraRoles) && rate < FEDERAL_MIN_WAGE) {
+    if (!isFixed && !isPhPayroll && isTechnicianTier && rate < FEDERAL_MIN_WAGE) {
       alert(`Technician-tier hourly rates can't be entered below the federal minimum wage ($${FEDERAL_MIN_WAGE.toFixed(2)}/hr).`);
       return;
     }

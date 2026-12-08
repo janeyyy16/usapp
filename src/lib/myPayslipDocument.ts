@@ -23,7 +23,7 @@ import { getSalaryHistory, entryEffectiveOn, payRateHistory } from "@/lib/supaba
 import { getMyFullProfile, getProfileEmployeeInfo } from "@/lib/supabase/users";
 import { getMyPayrollNotes } from "@/lib/supabase/payrollNotes";
 import type { MyPayslipRow } from "@/lib/supabase/payslips";
-import { ROLE_LABELS, hasAnyTechnicianPayRole } from "@/lib/roleLabels";
+import { ROLE_LABELS, paysAsTechnician } from "@/lib/roleLabels";
 import {
   PAYSLIP_STYLES,
   formatClockTime,
@@ -51,12 +51,12 @@ export async function loadPayslipDailyRows(opts: {
   extraRoles: string[] | null | undefined;
   payslip: MyPayslipRow;
 }): Promise<{ rows: PayslipDailyRow[]; schedule: PayslipSchedule | null }> {
-  const { profileId, uid, role, extraRoles, payslip } = opts;
+  const { profileId, uid, role, payslip } = opts;
   const [schedule, salaryHistory] = await Promise.all([
     uid ? getMyProfileSchedule(uid) : Promise.resolve(null),
     getSalaryHistory(profileId),
   ]);
-  const rateHistory = payRateHistory(salaryHistory, hasAnyTechnicianPayRole(role, extraRoles ?? []));
+  const rateHistory = payRateHistory(salaryHistory, paysAsTechnician(role));
   const holidays = await getCompanyHolidaysInRange(payslip.periodStart, payslip.periodEnd).catch(() => []);
   const pendingCorrections = await getPendingCorrectionsInRange(payslip.periodStart, payslip.periodEnd).catch(() => []);
   const attendance = await getAttendanceForRange(profileId, payslip.periodStart, payslip.periodEnd, {

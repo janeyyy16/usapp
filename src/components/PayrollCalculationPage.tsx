@@ -15,7 +15,7 @@ import { getCompanySalaryEntries, rateEffectiveOn, entryEffectiveOn, currentRate
 import { EmployeePayrollDetailModal } from "@/components/EmployeePayrollDetailModal";
 import { ActivityLogPanel } from "@/components/ActivityLogPanel";
 import { logModuleActivity } from "@/lib/supabase/moduleActivityLog";
-import { getRoleDepartmentBreakdown, isMealAlwaysPaidRole, usesFlatWeeklyOvertimeThreshold, hasAnyTechnicianPayRole } from "@/lib/roleLabels";
+import { getRoleDepartmentBreakdown, isMealAlwaysPaidRole, usesFlatWeeklyOvertimeThreshold, paysAsTechnician } from "@/lib/roleLabels";
 import { payGraceMinutesFor } from "@/lib/attendanceGrace";
 import { todayISO, localISODate } from "@/lib/localDate";
 
@@ -170,7 +170,6 @@ export function PayrollCalculationPage({ mod, sub }: { mod: ModuleDef; sub: SubM
       const dayEntries = (entriesByProfile.get(p.id) ?? []).slice().sort((a, b) => a.workDate.localeCompare(b.workDate));
       const seedDayEntries = seedEntriesByProfile.get(p.id) ?? [];
       const history = historyByProfile.get(p.id) ?? [];
-      const isTechnicianTier = hasAnyTechnicianPayRole(p.role, p.extra_roles);
       const currentEntry = entryEffectiveOn(history, endDate);
       const isFixed = currentEntry?.compensationType === "fixed";
       let regularHours = 0;
@@ -261,7 +260,7 @@ export function PayrollCalculationPage({ mod, sub }: { mod: ModuleDef; sub: SubM
         }
       }
       const paidPto = approvedPaidDates(ptoRequests.filter((r) => r.profileId === p.id), startDate, endDate, p.off_days ?? [], ptoEligibleDate(hireDates.get(p.id), p.created_at));
-      const holidayDates = isTechnicianTier ? [] : paidHolidayDates(companyHolidays, startDate, endDate, p.off_days ?? [], [...dayEntries.filter((d) => d.checkIn).map((d) => d.workDate), ...paidPto],
+      const holidayDates = paysAsTechnician(p.role) ? [] : paidHolidayDates(companyHolidays, startDate, endDate, p.off_days ?? [], [...dayEntries.filter((d) => d.checkIn).map((d) => d.workDate), ...paidPto],
         (date) => entryEffectiveOn(history, date)?.compensationType === "fixed" ? "fixed" : "hourly");
       const holidayHours = resolveScheduledNetHours(p.required_check_in || "", p.required_check_out || "", p.working_hours, p.meal_minutes);
       if (isFixed && currentEntry?.annualSalary) {

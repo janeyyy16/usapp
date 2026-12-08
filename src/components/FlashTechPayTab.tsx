@@ -59,7 +59,7 @@ import { normalizeLocationForRegionMatch } from "@/lib/locations";
 import { carIqEntryEffectiveOn, getCompanyCarIqHistory, type CarIqHistoryEntry } from "@/lib/supabase/carIqHistory";
 import { getCarIqFlags } from "@/lib/supabase/techDailyMileage";
 import { carIqRatesOn, CAR_IQ_RATE_HISTORY_START, getCarIqMileageRateHistory, getCompanyMapProvider, type CarIqMileageRateEntry } from "@/lib/supabase/companySettings";
-import { CAR_IQ_MILEAGE_RATE_WITH, CAR_IQ_MILEAGE_RATE_WITHOUT, hasAnyTechnicianPayRole } from "@/lib/roleLabels";
+import { CAR_IQ_MILEAGE_RATE_WITH, CAR_IQ_MILEAGE_RATE_WITHOUT, paysAsTechnician } from "@/lib/roleLabels";
 import { currentPayPeriod, listPayPeriods, type PayPeriod } from "@/lib/payPeriods";
 import { addDaysISO, todayISO } from "@/lib/localDate";
 import { matchTechnician } from "@/lib/dailyMileageImport";
@@ -231,7 +231,8 @@ export function FlashTechPayTab({ trips, users, canEdit, displayName }: Props) {
   const technicians = useMemo(
     () =>
       users
-        .filter((u) => u.is_active && hasAnyTechnicianPayRole(u.role, u.extra_roles as string[] | null))
+        // Main role only: an extra technician role is often just system access.
+        .filter((u) => u.is_active && paysAsTechnician(u.role))
         .map((u) => ({ id: u.id, name: u.display_name || u.email || "" }))
         .filter((u) => u.name)
         .sort((a, b) => a.name.localeCompare(b.name)),

@@ -155,16 +155,29 @@ export function hasAnyTechnicianPayRole(role: string | null | undefined, extraRo
 }
 
 /**
+ * PAY rules follow the MAIN role only. Extra roles are often given just for
+ * system access (e.g. Parts Manager + Branch Manager), so they must not change
+ * how someone is paid: holiday pay, paid meal, fixed-salary-as-guarantee,
+ * the technician minimum-wage floor. (An extra technician role still gets a
+ * technician pay row when that person actually has tech work in the period —
+ * see AccountingDashboard's getsTechPortion.)
+ */
+export function paysAsTechnician(role: string | null | undefined): boolean {
+  return TECHNICIAN_PAY_ROLES.has(normalizeRole(role));
+}
+
+/**
  * Field-technician-tier roles (same set as TECHNICIAN_PAY_ROLES) whose meal
  * break is always paid — Technicians, Branch/Senior Branch Manager, Tech
  * Manager, and Technical Director/Assistant Director aren't required to
  * punch Meal In/Out at all, so there's often no real punched duration for
- * calcWorkedHours to (dis)credit in the first place. Same check as
- * hasAnyTechnicianPayRole, named for its own call site — see timecards.ts's
- * computeMealTimeCredit for how this turns into extra pay.
+ * calcWorkedHours to (dis)credit in the first place. MAIN role only (see
+ * paysAsTechnician) — an extra technician role given for access doesn't make
+ * the meal paid. See timecards.ts's computeMealTimeCredit for how this turns
+ * into extra pay. extraRoles is accepted for older call sites and ignored.
  */
-export function isMealAlwaysPaidRole(role: string | null | undefined, extraRoles?: string[] | null): boolean {
-  return hasAnyTechnicianPayRole(role, extraRoles);
+export function isMealAlwaysPaidRole(role: string | null | undefined, _extraRoles?: string[] | null): boolean {
+  return paysAsTechnician(role);
 }
 
 /**
