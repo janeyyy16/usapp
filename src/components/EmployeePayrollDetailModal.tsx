@@ -187,7 +187,7 @@ const STATUS_LABEL: Record<AttendanceRow["status"], string> = {
   absent: "Absent",
   "missing-in": "Missing Clock In",
   "missing-out": "Missing Clock Out",
-  "missing-meal": "Paid Meal Included",
+  "missing-meal": "Meal Not Taken",
   "day-off": "Rest Day",
   holiday: "Holiday",
   "pending-correction": "Pending Time Correction Request",
@@ -215,8 +215,10 @@ const PTO_TYPE_LABEL: Record<string, string> = {
   unpaid: "Unpaid Leave",
 };
 /** "Vacation Leave" etc. when the specific PTO type is known, else the generic STATUS_LABEL fallback ("Paid Leave"/"Unpaid Leave"). */
-function statusLabelFor(row: AttendanceRow): string {
+function statusLabelFor(row: AttendanceRow, mealAlwaysPaid = false): string {
   if (row.paidHolidayFixed || row.paidHolidayHours) return "Paid Holiday";
+  // Paid meal is a technician-only rule (US, main role). Office staff (CSR etc.) see "Meal Not Taken".
+  if (row.status === "missing-meal" && mealAlwaysPaid) return "Paid Meal Included";
   if (row.status === "holiday" && row.holidayPaid !== undefined) return row.holidayPaid == null ? "Holiday - Not configured" : row.holidayPaid ? "Holiday - Paid" : "Holiday - Unpaid";
   if ((row.status === "paid-leave" || row.status === "unpaid-leave") && row.leaveType) {
     return PTO_TYPE_LABEL[row.leaveType] ?? STATUS_LABEL[row.status];
@@ -2144,10 +2146,10 @@ export function EmployeePayrollDetailModal({
                               }}
                               className="underline decoration-dotted underline-offset-2 hover:text-amber-200"
                             >
-                              {statusLabelFor(row)}
+                              {statusLabelFor(row, mealAlwaysPaid)}
                             </button>
                           ) : (
-                            statusLabelFor(row)
+                            statusLabelFor(row, mealAlwaysPaid)
                           )}
                           {(() => {
                             const r = resetsByDate.get(row.date);
