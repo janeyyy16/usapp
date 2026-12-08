@@ -184,6 +184,26 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
     const onAhs = new Set(ls.filter((l) => matches.get(statementLineKey(l))?.parts.length).map((l) => l.description.trim()));
     return { count: ls.length, amount: round2(ls.reduce((s, l) => s + l.openAmount, 0)), ras: ras.size, onAhs: onAhs.size };
   }, [lines, matches]);
+  // Shipping charges (REA# + the RA #) — what returns cost us in shipping. Per branch when
+  // the RA # ties to a ticket (an AHS part with it, or the same RA's returned-part credit).
+  const shipping = useMemo(() => {
+    const byBranchShip = new Map<string, { amount: number; count: number }>();
+    let amount = 0;
+    let tied = 0;
+    for (const l of lines) {
+      if (statementLineType(l) !== "shipping") continue;
+      const b = branchOf(matches.get(statementLineKey(l))) || NO_BRANCH;
+      if (b !== NO_BRANCH) tied++;
+      amount += l.openAmount;
+      const g = byBranchShip.get(b) ?? { amount: 0, count: 0 };
+      g.amount += l.openAmount;
+      g.count++;
+      byBranchShip.set(b, g);
+    }
+    const count = [...byBranchShip.values()].reduce((s, g) => s + g.count, 0);
+    return { amount: round2(amount), count, tied, byBranch: byBranchShip };
+  }, [lines, matches]);
+  const shippingHere = branch ? shipping.byBranch.get(branch) ?? { amount: 0, count: 0 } : { amount: shipping.amount, count: shipping.count };
 
   const branchOptions = useMemo(() => {
     const set = new Set<string>();
@@ -222,14 +242,18 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
   const visibleRows = showAll ? shown : shown.slice(0, ROW_CAP);
 
   const byBranch = useMemo(() => {
-    const m = new Map<string, { invoices: number; invoiceAmt: number; balanceDue: number; credits: number; creditAmt: number }>();
+    const m = new Map<string, { invoices: number; invoiceAmt: number; balanceDue: number; shipping: number; shippingCount: number; credits: number; creditAmt: number }>();
     for (const l of lines) {
       const b = branchOf(matches.get(statementLineKey(l))) || NO_BRANCH;
-      const g = m.get(b) ?? { invoices: 0, invoiceAmt: 0, balanceDue: 0, credits: 0, creditAmt: 0 };
+      const g = m.get(b) ?? { invoices: 0, invoiceAmt: 0, balanceDue: 0, shipping: 0, shippingCount: 0, credits: 0, creditAmt: 0 };
       if (l.section === "invoice") {
         g.invoices++;
         g.invoiceAmt += l.openAmount;
         g.balanceDue += l.balanceDue;
+        if (statementLineType(l) === "shipping") {
+          g.shipping += l.openAmount;
+          g.shippingCount++;
+        }
       } else {
         g.credits++;
         g.creditAmt += l.openAmount;
@@ -295,6 +319,7 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
       [`Balance Due ${mdy(selected.balanceDueDate)}`, selected.balanceDue],
       ["Open invoices", totals.invoiceOpen, `${totals.invoiceCount} invoices`],
       ["Open credits & payments", totals.creditOpen, `${totals.creditCount} credits`],
+      ["Shipping charges (REA#)", shipping.amount, `${shipping.count} charges`],
       ...(selected.aged ? [[], [`Aged Summary by ${mdy(selected.agedAsOf)}`], ["30 Day", "60 Day", "90 Day", "120 Day", "120+ Days"], [selected.aged.d30, selected.aged.d60, selected.aged.d90, selected.aged.d120, selected.aged.d120plus]] : []),
     ];
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(summary), "Summary");
@@ -314,7 +339,7 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
     XLSX.utils.book_append_sheet(wb, sheet("invoice"), "Open Invoices");
     XLSX.utils.book_append_sheet(
       wb,
-      XLSX.utils.aoa_to_sheet([["Branch", "Invoices", "Open", "Balance Due", "Credits", "Credit Amt."], ...byBranch.map((b) => [b.branch, b.invoices, round2(b.invoiceAmt), round2(b.balanceDue), b.credits, round2(b.creditAmt)])]),
+      XLSX.utils.aoa_to_sheet([["Branch", "Invoices", "Open", "Balance Due", "Shipping charges (REA#)", "Credits", "Credit Amt."], ...byBranch.map((b) => [b.branch, b.invoices, round2(b.invoiceAmt), round2(b.balanceDue), round2(b.shipping), b.credits, round2(b.creditAmt)])]),
       "By Branch",
     );
     XLSX.writeFile(wb, `marcone_statement_${selected.accountNo}_${selected.statementMonth.slice(0, 7)}.xlsx`);
@@ -407,7 +432,7 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
             {selected && (
               <>
                 {/* The statement's header, as Marcone prints it */}
-                <div className="mb-3 grid grid-cols-2 gap-2 md:grid-cols-4 xl:grid-cols-7">
+                <div className="mb-3 grid grid-cols-2 gap-2 md:grid-cols-4 xl:grid-cols-8">
                   <Card label="Account" value={selected.accountNo} sub={selected.title || `${statementMonthLabel(selected.statementMonth)} CUSTOMER STATEMENT`} />
                   <Card label={`To be applied on ${mdy(selected.creditsApplyDate)}`} value={money(selected.creditsTotal)} sub={plural(selected.creditCount, "open credit")} tone="emerald" />
                   <Card label={`Balance due ${mdy(selected.balanceDueDate)}`} value={money(selected.balanceDue)} sub="open invoices less the credits" tone="amber" strong />
@@ -418,6 +443,17 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
                     sub={`${plural(returns.count, "credit")} · ${plural(returns.ras, "RA")}${ahsReady ? ` · ${returns.onAhs} on AHS parts` : ""}`}
                     tone="emerald"
                     onClick={returns.count ? () => { setTab("credit"); setTypeFilter("return"); setAhsFilter(""); setBranch(""); setShowAll(false); } : undefined}
+                  />
+                  <Card
+                    label={branch ? `Shipping charges · ${branch}` : "Shipping charges (REA#)"}
+                    value={money(shippingHere.amount)}
+                    sub={
+                      branch
+                        ? `${plural(shippingHere.count, "charge")} here · ${money(shipping.amount)} all branches`
+                        : `${plural(shipping.count, "charge")}${ahsReady ? ` · ${shipping.tied} tied to a branch` : ""} · pick a branch below to see its share`
+                    }
+                    tone="amber"
+                    onClick={shipping.count ? () => { setTab("invoice"); setTypeFilter("shipping"); setAhsFilter(""); setBalanceOnly(false); setShowAll(false); } : undefined}
                   />
                   <Card
                     label="No ticket in AHS"
@@ -468,7 +504,7 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
                         </select>
                         <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value as StatementLineType | "")} aria-label="Type" className="rounded-md border border-white/15 bg-slate-950 px-2 py-1 text-white focus:outline-none focus:border-blue-500">
                           <option value="">All types</option>
-                          {(tab === "credit" ? (["return", "po-credit"] as const) : (["po-invoice", "return-label"] as const)).map((t) => (
+                          {(tab === "credit" ? (["return", "po-credit"] as const) : (["po-invoice", "shipping"] as const)).map((t) => (
                             <option key={t} value={t}>{STATEMENT_LINE_TYPE_LABEL[t]}</option>
                           ))}
                         </select>
@@ -498,6 +534,7 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
                             <th className="px-3 py-2 text-right font-semibold">Invoices</th>
                             <th className="px-3 py-2 text-right font-semibold">Open</th>
                             <th className="px-3 py-2 text-right font-semibold">Balance Due</th>
+                            <th className="px-3 py-2 text-right font-semibold" title="REA# shipping charges for returned parts">Shipping</th>
                             <th className="px-3 py-2 text-right font-semibold">Credits</th>
                             <th className="px-3 py-2 text-right font-semibold">Credit Amt.</th>
                           </tr>
@@ -509,6 +546,7 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
                               <td className="px-3 py-1.5 text-right tabular-nums">{b.invoices || ""}</td>
                               <td className="px-3 py-1.5 text-right tabular-nums">{b.invoices ? money(b.invoiceAmt) : ""}</td>
                               <td className={`px-3 py-1.5 text-right tabular-nums ${round2(b.balanceDue) ? "text-amber-300" : "text-slate-500"}`}>{b.invoices ? money(b.balanceDue) : ""}</td>
+                              <td className="px-3 py-1.5 text-right tabular-nums text-amber-200" title={b.shippingCount ? plural(b.shippingCount, "shipping charge") : undefined}>{b.shippingCount ? money(b.shipping) : ""}</td>
                               <td className="px-3 py-1.5 text-right tabular-nums">{b.credits || ""}</td>
                               <td className="px-3 py-1.5 text-right tabular-nums text-emerald-300">{b.credits ? money(b.creditAmt) : ""}</td>
                             </tr>
@@ -518,13 +556,14 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
                             <td className="px-3 py-1.5 text-right tabular-nums">{totals.invoiceCount.toLocaleString()}</td>
                             <td className="px-3 py-1.5 text-right tabular-nums">{money(totals.invoiceOpen)}</td>
                             <td className="px-3 py-1.5 text-right tabular-nums text-amber-300">{money(totals.balanceDue)}</td>
+                            <td className="px-3 py-1.5 text-right tabular-nums text-amber-200">{money(shipping.amount)}</td>
                             <td className="px-3 py-1.5 text-right tabular-nums">{totals.creditCount.toLocaleString()}</td>
                             <td className="px-3 py-1.5 text-right tabular-nums text-emerald-300">{money(totals.creditOpen)}</td>
                           </tr>
                         </tbody>
                       </table>
                       <p className="border-t border-white/10 px-3 py-1.5 text-[11px] text-slate-400">
-                        Branch is the AHS ticket&apos;s branch, else the branch code on the PO # ({NO_BRANCH}: RA credits and lines with neither). Click a branch to see its lines.
+                        Branch is the AHS ticket&apos;s branch, else the branch code on the PO # ({NO_BRANCH}: RA credits and lines with neither). Shipping = REA# charges; one gets a branch when its RA # is on an AHS part or on a returned-part credit tied to a ticket. Click a branch to see its lines.
                       </p>
                     </div>
                   ) : (
@@ -633,13 +672,13 @@ function Card({ label, value, sub, tone, strong, onClick }: { label: string; val
 const TYPE_TONE: Record<StatementLineType, string> = {
   return: "border-emerald-400/30 bg-emerald-500/10 text-emerald-200",
   "po-credit": "border-sky-400/30 bg-sky-500/10 text-sky-200",
-  "return-label": "border-amber-400/30 bg-amber-500/10 text-amber-200",
+  shipping: "border-amber-400/30 bg-amber-500/10 text-amber-200",
   "po-invoice": "border-white/10 bg-white/5 text-slate-300",
 };
 const TYPE_TITLE: Record<StatementLineType, string> = {
   return: "Credit for a returned part — the Description is Marcone's RA # (Return Authorization)",
   "po-credit": "Credit with our PO # as the Description",
-  "return-label": "Return label charge for an RA (REA#)",
+  shipping: "Shipping charge for a returned part (REA# + the RA #)",
   "po-invoice": "Invoice with our PO # as the Description",
 };
 

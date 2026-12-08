@@ -112,6 +112,19 @@ describe("matchStatementLines", () => {
     expect(at("78407507").tickets[0].ticketNo).toBe("OTHER-1");
   });
 
+  it("gives an REA# shipping charge the ticket / branch of the same RA #'s returned-part credit", () => {
+    // The RA credit is tied through its Credit # (no part has RA 7300001); the shipping line only names the RA.
+    const credit = { section: "credit" as const, lineNo: 50, docDate: "2026-11-02", documentNo: "78500001", description: "7300001", dueDate: "2026-11-02", amount: -40, openAmount: -40, balanceDue: 0 };
+    const ship = { section: "invoice" as const, lineNo: 99, docDate: "2026-10-04", documentNo: "77711861", description: "REA#7300001", dueDate: "2026-11-03", amount: 12.49, openAmount: 12.49, balanceDue: 0 };
+    const mm = matchStatementLines([credit, ship], [...parts, part("e", "t2", { creditNo: "78500001" })], byNo, byId);
+    expect(mm.get("credit:50")).toMatchObject({ partVia: "credit", branch: "Columbus" });
+    expect(mm.get("invoice:99")).toMatchObject({ branch: "Columbus", partVia: null, parts: [] });
+    expect(mm.get("invoice:99")!.tickets[0].ticketNo).toBe("1009751873-10");
+    // No line ties that RA # to a ticket → stays without a branch.
+    const lone = { ...ship, lineNo: 98, description: "REA#7999999" };
+    expect(matchStatementLines([lone], parts, byNo, byId).get("invoice:98")).toMatchObject({ branch: "", tickets: [] });
+  });
+
   it("falls back to the PO #'s ticket, then to its branch code", () => {
     expect(at("79260849")).toMatchObject({ partVia: null, branch: "Columbus" });
     expect(at("79260849").tickets[0].ticketNo).toBe("1009751873-10");
@@ -135,10 +148,10 @@ describe("statementPo", () => {
     expect(statementPo("26001274446DFB-MP").ticketCandidates).toEqual(["26001274446DFB", "26001274446DF"]);
   });
 
-  it("tells a returned part (RA #) from a PO credit, and a return label from a PO invoice", () => {
+  it("tells a returned part (RA #) from a PO credit, and a shipping charge (REA#) from a PO invoice", () => {
     expect(statementLineType({ section: "credit", description: "7220516" })).toBe("return");
     expect(statementLineType({ section: "credit", description: "SA-5497662-NV" })).toBe("po-credit");
-    expect(statementLineType({ section: "invoice", description: "REA#7197253" })).toBe("return-label");
+    expect(statementLineType({ section: "invoice", description: "REA#7197253" })).toBe("shipping");
     expect(statementLineType({ section: "invoice", description: "1008652324-12-SL" })).toBe("po-invoice");
   });
 

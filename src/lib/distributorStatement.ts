@@ -334,22 +334,22 @@ export function statementRaNo(description: string): string | null {
  * What a line is, from its Description:
  *   return       a credit for a returned part — Description is the RA # (Marcone's Return Authorization)
  *   po-credit    any other credit — Description is our PO #
- *   return-label a return label charge — "REA#" + the RA #
+ *   shipping     a shipping charge — "REA#" + the RA # (Marcone's charge for shipping a returned part)
  *   po-invoice   any other invoice — Description is our PO #
  */
-export type StatementLineType = "return" | "po-credit" | "return-label" | "po-invoice";
+export type StatementLineType = "return" | "po-credit" | "shipping" | "po-invoice";
 
 export const STATEMENT_LINE_TYPE_LABEL: Record<StatementLineType, string> = {
   return: "Returned part",
   "po-credit": "Credit on PO",
-  "return-label": "Return label",
+  shipping: "Shipping charge",
   "po-invoice": "Invoice on PO",
 };
 
 export function statementLineType(l: Pick<StatementLine, "section" | "description">): StatementLineType {
   const d = l.description.trim();
   if (l.section === "credit") return /^\d{7}$/.test(d) ? "return" : "po-credit";
-  return /^REA#/i.test(d) ? "return-label" : "po-invoice";
+  return /^REA#/i.test(d) ? "shipping" : "po-invoice";
 }
 
 export interface StatementPo {
@@ -489,6 +489,20 @@ export function matchStatementLines(
       }
     }
     out.set(statementLineKey(l), { tickets, parts: ps, partVia: via, branch: tickets[0]?.location || po.branch });
+  }
+  // A line that only names an RA # (an REA# shipping charge, a returned-part credit) with no
+  // ticket of its own takes the ticket / branch another line with the same RA # was tied to.
+  const tiedByRa = new Map<string, StatementLineMatch>();
+  for (const l of lines) {
+    const ra = statementRaNo(l.description);
+    const m = out.get(statementLineKey(l));
+    if (ra && m && m.tickets.length && !tiedByRa.has(ra)) tiedByRa.set(ra, m);
+  }
+  for (const l of lines) {
+    const ra = statementRaNo(l.description);
+    const m = out.get(statementLineKey(l));
+    const from = ra ? tiedByRa.get(ra) : undefined;
+    if (m && from && !m.tickets.length) out.set(statementLineKey(l), { ...m, tickets: from.tickets, branch: m.branch || from.branch });
   }
   return out;
 }
