@@ -3,9 +3,10 @@ import { AlertTriangle, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Loade
 import {
   GRADERS, GRADE_META, GradeMedal, LETTER_META, fmtPayDate, gradeName, letterGrade, payPeriodsThrough,
   shortAvgHours, shortAvgMiles, shortDailyAvg, shortErrorCount, shortFlashAvg, shortPoints, shortRedoPct, shortTotalTicket, usesFlashScoring,
-  type Grade,
+  type Grade, DEFAULT_MIN_GRADED_WORKING_DAYS, isUnderWorkingDays, NotGradedMedal,
 } from "@/components/techPerformanceGrading";
 import { getMyPerformance, getUncorrectedAutoClockOut, type MyPerformance } from "@/lib/supabase/myPerformance";
+import { getTechPerfMinWorkingDays } from "@/lib/supabase/companySettings";
 
 const EXPANDED_KEY = "ahs:mobile-standing-expanded";
 const fmt1 = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 1 });
@@ -51,6 +52,13 @@ export function MyStandingCard({ profileId, today }: { profileId: string; today:
   const key = `${period.start}|${period.end}`;
   const loading = loaded?.key !== key;
   const data = loaded?.data ?? null;
+  // Fewer Working Days than this = not graded (company setting, migration 0512).
+  const [minGradedDays, setMinGradedDays] = useState(DEFAULT_MIN_GRADED_WORKING_DAYS);
+  useEffect(() => {
+    let cancelled = false;
+    getTechPerfMinWorkingDays().then((s) => { if (!cancelled && s.days != null) setMinGradedDays(s.days); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -105,15 +113,18 @@ export function MyStandingCard({ profileId, today }: { profileId: string; today:
   const errors = shortErrorCount(data);
   const openMeetings = data.meetings.filter((m) => m.status === "required");
 
+  const notGraded = isUnderWorkingDays(data.daysWorked, minGradedDays);
   const rankRow = (
-    <div className="mh-standing-hero flex items-center gap-3" style={{ ["--g" as string]: LETTER_META[grade].rim }}>
+    <div className="mh-standing-hero flex items-center gap-3" style={{ ["--g" as string]: notGraded ? "rgba(255,255,255,0.3)" : LETTER_META[grade].rim }}>
       <span className="mh-medal">
-        <GradeMedal grade={grade} />
+        {notGraded ? <NotGradedMedal /> : <GradeMedal grade={grade} />}
       </span>
       <div className="min-w-0 flex-1">
-        <div className="truncate text-base font-bold text-white">{gradeName(grade)}</div>
+        <div className="truncate text-base font-bold text-white">{notGraded ? (isCurrent ? "Not graded yet" : "Not graded") : gradeName(grade)}</div>
         <div className="truncate text-xs text-slate-300">
-          {points} point{points === 1 ? "" : "s"}
+          {notGraded
+            ? `${data.daysWorked} of ${minGradedDays} working days needed`
+            : `${points} point${points === 1 ? "" : "s"}`}
         </div>
       </div>
       <div className={`mh-metric rounded-2xl px-3 py-1.5 text-center ring-1 ring-inset ${GRADE_META[GRADERS.errorCount(errors)].pill}`} title={GRADE_META[GRADERS.errorCount(errors)].label}>

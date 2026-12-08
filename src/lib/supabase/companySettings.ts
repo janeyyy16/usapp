@@ -301,6 +301,38 @@ export async function deleteCarIqMileageRate(effectiveDate: string): Promise<voi
   }
 }
 
+/**
+ * Technician Performance: fewer Working Days than this in the period = not
+ * graded (migration 0512). `days` is null when it has never been set — the
+ * page then uses DEFAULT_MIN_GRADED_WORKING_DAYS (7).
+ */
+export interface TechPerfMinWorkingDaysSetting {
+  days: number | null;
+  changedBy: string | null;
+  changedAt: string | null;
+}
+
+export async function getTechPerfMinWorkingDays(): Promise<TechPerfMinWorkingDaysSetting> {
+  const { data, error } = await supabase.from("companies").select("settings").limit(1).maybeSingle();
+  if (error) console.error("getTechPerfMinWorkingDays error:", error.message);
+  const s = ((data?.settings as Record<string, unknown> | null) ?? {}) as Record<string, unknown>;
+  const days = s.techPerfMinWorkingDays;
+  return {
+    days: typeof days === "number" && Number.isFinite(days) ? days : null,
+    changedBy: typeof s.techPerfMinWorkingDaysChangedBy === "string" ? s.techPerfMinWorkingDaysChangedBy : null,
+    changedAt: typeof s.techPerfMinWorkingDaysChangedAt === "string" ? s.techPerfMinWorkingDaysChangedAt : null,
+  };
+}
+
+/** Super Admin only (role or extra role; IT counts) — enforced by the set_tech_perf_min_working_days RPC. 0–14; 0 grades everyone. */
+export async function setTechPerfMinWorkingDays(days: number): Promise<void> {
+  const { error } = await supabase.rpc("set_tech_perf_min_working_days", { p_days: days });
+  if (error) {
+    console.error("setTechPerfMinWorkingDays error:", error.message);
+    throw new Error(error.message);
+  }
+}
+
 /** Admin/Finance/Superadmin only — enforced server-side by the set_car_iq_mileage_rates RPC. */
 export async function setCarIqMileageRates(rateWith: number, rateWithout: number): Promise<void> {
   const { error } = await supabase.rpc("set_car_iq_mileage_rates", { p_with: rateWith, p_without: rateWithout });

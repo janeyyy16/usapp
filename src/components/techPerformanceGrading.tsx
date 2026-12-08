@@ -189,6 +189,28 @@ export const LETTER_META: Record<LetterGrade, { medal: string; range: string; bg
 /** The grade's name without its emoji ("Master", "Needs Attention", …). */
 export const gradeName = (g: LetterGrade) => LETTER_META[g].medal.replace(/^\S+\s+/, "");
 
+// Too few Working Days to grade: a technician with fewer Working Days in
+// the period than this gets no grade and no points ("Not graded"). The
+// number is a company setting only a Super Admin can change (companies.
+// settings.techPerfMinWorkingDays, migration 0512); 7 until it's set, 0 =
+// grade everyone.
+export const DEFAULT_MIN_GRADED_WORKING_DAYS = 7;
+export const isUnderWorkingDays = (daysWorked: number, minDays: number): boolean => minDays > 0 && daysWorked < minDays;
+export const notGradedReason = (daysWorked: number, minDays: number) =>
+  `${daysWorked} working day${daysWorked === 1 ? "" : "s"} (under ${minDays})`;
+
+/** Same coin as GradeMedal, empty — for a technician not graded (too few Working Days). */
+export function NotGradedMedal({ size = "md" }: { size?: "sm" | "md" }) {
+  return (
+    <span
+      className={`inline-flex shrink-0 items-center justify-center rounded-full border border-dashed border-white/30 text-white/50 font-black ${size === "sm" ? "h-6 w-6 text-[11px]" : "h-8 w-8 text-sm"}`}
+      aria-hidden
+    >
+      –
+    </span>
+  );
+}
+
 export function GradeMedal({ grade, size = "md" }: { grade: LetterGrade; size?: "sm" | "md" }) {
   const meta = LETTER_META[grade];
   // Longer grades (SS, SSS) get a smaller, tighter font to fit the coin.

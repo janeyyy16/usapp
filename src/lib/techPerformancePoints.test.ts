@@ -3,6 +3,7 @@ vi.mock("./supabase/client", () => ({ supabase: {} }));
 import { flashTripDates } from "./supabase/myPerformance";
 import {
   flashAvgPoints, gradeScaleFor, GRADERS, LETTER_META, pointsRangeText, shortFlashAvg, shortPoints, shortPointsBreakdown, usesFlashScoring, type ShortRowInput,
+  DEFAULT_MIN_GRADED_WORKING_DAYS, isUnderWorkingDays, notGradedReason,
 } from "@/components/techPerformanceGrading";
 
 const NEW = "2026-11-08"; // first pay period with the new points
@@ -95,5 +96,25 @@ describe("points breakdown (hover on Points)", () => {
     const flash = shortPointsBreakdown(r, NEW).find((p) => p.label === "Flash Tech Avg")!;
     expect(flash).toMatchObject({ value: "6.5", points: flashAvgPoints(6.5) });
     expect(shortPointsBreakdown(base, NEW).find((p) => p.label === "Flash Tech Avg")).toMatchObject({ value: "—", points: 0, grade: null });
+  });
+});
+
+describe("not graded under the minimum working days", () => {
+  it("defaults to 7: 6 or fewer working days are not graded, 7 and up are", () => {
+    expect(DEFAULT_MIN_GRADED_WORKING_DAYS).toBe(7);
+    expect(isUnderWorkingDays(0, 7)).toBe(true);
+    expect(isUnderWorkingDays(2, 7)).toBe(true);
+    expect(isUnderWorkingDays(6, 7)).toBe(true);
+    expect(isUnderWorkingDays(7, 7)).toBe(false);
+    expect(isUnderWorkingDays(12, 7)).toBe(false);
+  });
+  it("follows the Super Admin's number, and 0 grades everyone", () => {
+    expect(isUnderWorkingDays(7, 8)).toBe(true);
+    expect(isUnderWorkingDays(8, 8)).toBe(false);
+    expect(isUnderWorkingDays(0, 0)).toBe(false);
+  });
+  it("says why", () => {
+    expect(notGradedReason(2, 7)).toBe("2 working days (under 7)");
+    expect(notGradedReason(1, 7)).toBe("1 working day (under 7)");
   });
 });

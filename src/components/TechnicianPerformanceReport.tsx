@@ -89,7 +89,9 @@ import { getClockInMeetingsInRange } from "@/lib/supabase/clockInMeetings";
 import { getFlashTripSpans, flashTripDates } from "@/lib/supabase/myPerformance";
 import {
   FIRST_PAY_PERIOD, payPeriodsThrough, fmtPayDate, shortPointsBreakdown, type PointsPart, shortTotalTicket, shortRedoPct, shortDailyAvg, shortFlashAvg, flashAvgPoints, FLASH_AVG_SCALE, shortAvgHours, shortAvgMiles, shortErrorCount, fmtRedoPct, Grade, GRADE_META, GRADE_ORDER, GRADE_HEX, gradeAtLeast, GRADERS, GRADE_POINTS, CAPPED_GRADE_POINTS, AVG_HOURS_POINTS, AVG_MILES_POINTS, ShortRowInput, shortPoints, LetterGrade, LETTER_GRADES, letterGrade, LETTER_META, gradeName, GradeMedal, fmtPoints, gradeScaleFor, usesFlashScoring, pointsRangeText, GradePill,
+  DEFAULT_MIN_GRADED_WORKING_DAYS, isUnderWorkingDays, notGradedReason, NotGradedMedal,
 } from "@/components/techPerformanceGrading";
+import { getTechPerfMinWorkingDays, setTechPerfMinWorkingDays, type TechPerfMinWorkingDaysSetting } from "@/lib/supabase/companySettings";
 import { Tooltip as UiTooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { getCsrTeamComposition, type CsrTeamComposition } from "@/lib/supabase/csrTeams";
 import { visibleAttendanceProfileIds } from "@/lib/notifyRouting";
@@ -411,6 +413,17 @@ export function TechnicianPerformanceReport({ mod }: { mod: ModuleDef; sub: SubM
   // from the 11/08/2026 pay period on, see usesFlashScoring).
   const [gradedPeriodStart, setGradedPeriodStart] = useState(FIRST_PAY_PERIOD.start);
   const flashScored = usesFlashScoring(gradedPeriodStart);
+  // Fewer Working Days than this = "Not graded" (no grade, no points).
+  // Company setting, editable by a Super Admin only (migration 0512).
+  const [minDaysSetting, setMinDaysSetting] = useState<TechPerfMinWorkingDaysSetting | null>(null);
+  const minGradedDays = minDaysSetting?.days ?? DEFAULT_MIN_GRADED_WORKING_DAYS;
+  const notGraded = (r: { daysWorked: number }) => isUnderWorkingDays(r.daysWorked, minGradedDays);
+  const canEditMinDays = isCompanySuperAdminRole(role, extraRoles);
+  useEffect(() => {
+    let cancelled = false;
+    getTechPerfMinWorkingDays().then((s) => { if (!cancelled) setMinDaysSetting(s); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
   const [dailyTickets, setDailyTickets] = useState<TechCompletedTicketDaily[]>([]);
   const [mileageDaily, setMileageDaily] = useState<MileageDayDetail[]>([]);
   /** profileId -> workDate -> hours worked that day, for the current period — mirrors mileageDaily/dailyTickets, kept for the import-template export (see handleDownloadImportTemplate). */
@@ -1128,6 +1141,8 @@ export function TechnicianPerformanceReport({ mod }: { mod: ModuleDef; sub: SubM
       }
     };
     return [...filteredRows].sort((a, b) => {
+      // Not graded (too few Working Days) always sorts below the graded, either direction.
+      if (sortKey === "shortPoints" && notGraded(a) !== notGraded(b)) return notGraded(a) ? 1 : -1;
       const av = val(a), bv = val(b);
       if (typeof av === "string" && typeof bv === "string") return av.localeCompare(bv) * dir;
       const diff = ((av as number) - (bv as number)) * dir;
@@ -1137,7 +1152,8 @@ export function TechnicianPerformanceReport({ mod }: { mod: ModuleDef; sub: SubM
       }
       return diff;
     });
-  }, [filteredRows, sortKey, sortDir, gradedPeriodStart]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filteredRows, sortKey, sortDir, gradedPeriodStart, minGradedDays]);
 
   const groupedRows = useMemo(() => {
     if (groupBy === "none") return [{ groupName: null as string | null, rows: sortedRows }];
@@ -1202,12 +1218,14 @@ export function TechnicianPerformanceReport({ mod }: { mod: ModuleDef; sub: SubM
   const top10Chart = useMemo(
     () => filteredRows
       .filter(inChartScope)
+      // Not graded (too few Working Days) isn't ranked.
+      .filter((r) => !notGraded(r))
       // Ranked by Points; ties go to the higher Total Ticket.
       .sort((a, b) => shortPoints(b, gradedPeriodStart) - shortPoints(a, gradedPeriodStart) || shortTotalTicket(b) - shortTotalTicket(a))
       .slice(0, 10)
       .map((r) => ({ name: r.name.split(" ")[0] || r.name, fullName: r.name, value: shortPoints(r, gradedPeriodStart) })),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [filteredRows, scopeBranches, gradedPeriodStart],
+    [filteredRows, scopeBranches, gradedPeriodStart, minGradedDays],
   );
 
   // Trend by pay period: the median technician's Average Tickets, Total
@@ -1362,8 +1380,9 @@ export function TechnicianPerformanceReport({ mod }: { mod: ModuleDef; sub: SubM
           const p = shortRedoPct(r);
           const a = shortDailyAvg(r);
           const pts = shortPoints(r, gradedPeriodStart);
+          const ng = notGraded(r);
           return [
-            r.name, gradeName(letterGrade(pts)), pts, fmt1(a), ...(flashScored ? [fmtFlashAvg(r)] : []), shortTotalTicket(r), fmtRedoPct(p), r.daysWorked,
+            r.name, ng ? `Not graded - ${notGradedReason(r.daysWorked, minGradedDays)}` : gradeName(letterGrade(pts)), ng ? "" : pts, fmt1(a), ...(flashScored ? [fmtFlashAvg(r)] : []), shortTotalTicket(r), fmtRedoPct(p), r.daysWorked,
             fmt1(shortAvgHours(r)), fmt1(shortAvgMiles(r)), shortErrorCount(r),
             r.minorTicketCount, r.majorTicketCount, r.redoCount, fmt1(r.miles), fmt1(r.hoursWorked),
           ];
@@ -1657,6 +1676,14 @@ export function TechnicianPerformanceReport({ mod }: { mod: ModuleDef; sub: SubM
           paint("shortErrorCount", GRADERS.errorCount(shortErrorCount(r)));
           const pts = shortPoints(r, gradedPeriodStart);
           const letter = letterGrade(pts);
+          if (notGraded(r)) {
+            row.getCell("shortPoints").value = "—";
+            const ngCell = row.getCell("shortGrade");
+            ngCell.value = `Not graded - ${notGradedReason(r.daysWorked, minGradedDays)}`;
+            ngCell.alignment = { horizontal: "center" };
+            ngCell.font = { italic: true, color: { argb: "FF71717A" } };
+            continue;
+          }
           row.getCell("shortPoints").value = pts;
           row.getCell("shortPoints").font = { bold: true };
           const gradeCell = row.getCell("shortGrade");
@@ -2349,6 +2376,7 @@ export function TechnicianPerformanceReport({ mod }: { mod: ModuleDef; sub: SubM
                       </span>
                     ))}
                   </div>
+                  <MinWorkingDaysRule setting={minDaysSetting} minDays={minGradedDays} canEdit={canEditMinDays} onSaved={setMinDaysSetting} />
                   <div className="mt-3 flex items-start gap-2 rounded-md border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
                     <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0 text-amber-400" aria-hidden />
                     <p>
@@ -2545,14 +2573,33 @@ export function TechnicianPerformanceReport({ mod }: { mod: ModuleDef; sub: SubM
                               <tr key={r.id} className="border-b border-white/5 hover:bg-white/5">
                                 {nameCell}
                                 <td className="px-3 py-1 border-l border-white/10">
-                                  <span className="inline-flex items-center gap-2 whitespace-nowrap">
-                                    <GradeMedal grade={letterGrade(points)} />
-                                    <span className="text-xs font-semibold">{gradeName(letterGrade(points))}</span>
-                                  </span>
+                                  {notGraded(r) ? (
+                                    <span className="inline-flex items-center gap-2 whitespace-nowrap" title={`Not graded: fewer than ${minGradedDays} working days in this period`}>
+                                      <NotGradedMedal />
+                                      <span className="leading-tight">
+                                        <span className="block text-xs font-semibold text-muted-foreground">Not graded</span>
+                                        <span className="block text-[10px] text-muted-foreground/80">Under {minGradedDays} working days</span>
+                                      </span>
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                                      <GradeMedal grade={letterGrade(points)} />
+                                      <span className="text-xs font-semibold">{gradeName(letterGrade(points))}</span>
+                                    </span>
+                                  )}
                                 </td>
                                 <td className="px-3 py-1.5 text-right">
-                                  <PointsBreakdownTip name={r.name} total={points} parts={shortPointsBreakdown(r, gradedPeriodStart)}>
-                                    <span tabIndex={0} className="inline-flex justify-end min-w-[2.5rem] cursor-help rounded-md bg-white/10 px-2 py-0.5 tabular-nums font-bold hover:bg-white/20 focus:outline-none focus:ring-1 focus:ring-blue-400">{points}</span>
+                                  <PointsBreakdownTip
+                                    name={r.name}
+                                    total={points}
+                                    parts={shortPointsBreakdown(r, gradedPeriodStart)}
+                                    notGradedNote={notGraded(r) ? notGradedReason(r.daysWorked, minGradedDays) : null}
+                                  >
+                                    {notGraded(r) ? (
+                                      <span tabIndex={0} className="inline-flex justify-end min-w-[2.5rem] cursor-help rounded-md px-2 py-0.5 tabular-nums text-muted-foreground hover:bg-white/10 focus:outline-none focus:ring-1 focus:ring-blue-400">—</span>
+                                    ) : (
+                                      <span tabIndex={0} className="inline-flex justify-end min-w-[2.5rem] cursor-help rounded-md bg-white/10 px-2 py-0.5 tabular-nums font-bold hover:bg-white/20 focus:outline-none focus:ring-1 focus:ring-blue-400">{points}</span>
+                                    )}
                                   </PointsBreakdownTip>
                                 </td>
                                 {gradedTd(GRADERS.dailyAvg(dailyAvg), fmt1(dailyAvg))}
@@ -3131,8 +3178,100 @@ function TechDetailPanel({
   );
 }
 
+/**
+ * The "Not graded" rule under the grade legend: fewer Working Days than
+ * `minDays` = no grade, no points. Everyone sees it; only a Super Admin
+ * can change the number (the RPC checks again, migration 0512).
+ */
+function MinWorkingDaysRule({ setting, minDays, canEdit, onSaved }: {
+  setting: TechPerfMinWorkingDaysSetting | null;
+  minDays: number;
+  canEdit: boolean;
+  onSaved: (s: TechPerfMinWorkingDaysSetting) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const draftNum = Number(draft);
+  const draftOk = draft.trim() !== "" && Number.isInteger(draftNum) && draftNum >= 0 && draftNum <= 14;
+  const save = async () => {
+    if (!draftOk) return;
+    setSaving(true);
+    setErr(null);
+    try {
+      await setTechPerfMinWorkingDays(draftNum);
+      onSaved(await getTechPerfMinWorkingDays());
+      setEditing(false);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Couldn't save");
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-md border border-white/10 bg-white/[0.03] px-3 py-2 text-[11px]">
+      <NotGradedMedal size="sm" />
+      <span>
+        <span className="font-semibold">Not graded:</span>{" "}
+        {minDays > 0 ? (
+          <>a technician with fewer than <span className="font-semibold">{minDays}</span> Working Days in the period gets no grade and no points (too few days to grade).</>
+        ) : (
+          <>off — every technician is graded, whatever their Working Days.</>
+        )}
+      </span>
+      {setting?.changedBy && setting.changedAt && (
+        <span className="text-muted-foreground">Set by {setting.changedBy} on {fmtPayDate(setting.changedAt.slice(0, 10))}</span>
+      )}
+      {canEdit && !editing && (
+        <button
+          type="button"
+          onClick={() => { setDraft(String(minDays)); setErr(null); setEditing(true); }}
+          className="inline-flex items-center gap-1 rounded-md border border-white/15 px-2 py-0.5 text-[11px] text-sky-300 hover:bg-white/10"
+          title="Super Admin only"
+        >
+          <PencilLine className="h-3 w-3" aria-hidden /> Change
+        </button>
+      )}
+      {canEdit && editing && (
+        <span className="inline-flex flex-wrap items-center gap-2">
+          <label className="inline-flex items-center gap-1.5">
+            Fewer than
+            <input
+              type="number"
+              min={0}
+              max={14}
+              step={1}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") void save(); if (e.key === "Escape") setEditing(false); }}
+              className="w-14 rounded-md border border-white/15 bg-black/30 px-1.5 py-0.5 text-right tabular-nums"
+              autoFocus
+              aria-label="Minimum working days to be graded"
+            />
+            Working Days = not graded
+          </label>
+          <button
+            type="button"
+            onClick={() => void save()}
+            disabled={!draftOk || saving}
+            className="rounded-md bg-blue-600 px-2 py-0.5 text-[11px] font-semibold text-white disabled:opacity-40"
+          >
+            {saving ? "Saving…" : "Save"}
+          </button>
+          <button type="button" onClick={() => setEditing(false)} disabled={saving} className="rounded-md px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-white/10">
+            Cancel
+          </button>
+          <span className="text-muted-foreground">0 = grade everyone · max 14</span>
+        </span>
+      )}
+      {err && <span className="text-rose-300">{err}</span>}
+    </div>
+  );
+}
+
 /** Hover / focus on Points: each scored factor, its value and grade, and the points it adds — they sum to the total. */
-function PointsBreakdownTip({ name, total, parts, children }: { name: string; total: number; parts: PointsPart[]; children: ReactNode }) {
+function PointsBreakdownTip({ name, total, parts, notGradedNote, children }: { name: string; total: number; parts: PointsPart[]; notGradedNote?: string | null; children: ReactNode }) {
   const pts = (p: number) => (p > 0 ? `+${p}` : p < 0 ? `−${-p}` : "0");
   return (
     <TooltipProvider delayDuration={120}>
@@ -3163,9 +3302,14 @@ function PointsBreakdownTip({ name, total, parts, children }: { name: string; to
                 </tr>
               ))}
               <tr className="bg-white/5 font-semibold">
-                <td className="px-3 py-1.5" colSpan={3}>Total · {gradeName(letterGrade(total))}</td>
-                <td className="px-3 py-1.5 text-right tabular-nums">{total}</td>
+                <td className="px-3 py-1.5" colSpan={3}>Total · {notGradedNote ? "Not graded" : gradeName(letterGrade(total))}</td>
+                <td className={`px-3 py-1.5 text-right tabular-nums ${notGradedNote ? "text-slate-500" : ""}`}>{total}</td>
               </tr>
+              {notGradedNote && (
+                <tr>
+                  <td className="px-3 py-1.5 text-[10px] text-amber-200" colSpan={4}>Not graded: {notGradedNote}. These points don't count toward a grade.</td>
+                </tr>
+              )}
             </tbody>
           </table>
         </TooltipContent>
