@@ -33,9 +33,9 @@ import { PasswordGateModal } from "@/components/PasswordGateModal";
 import { needsPassword, usePasswordChecks } from "@/lib/passwordChecks";
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { ManagerName } from "@/components/ManagerName";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useSmartBack } from "@/hooks/useSmartBack";
-import { ChevronLeft, Pencil, Check, Loader2, Filter, CalendarDays, ListChecks, Paperclip, Flag, History, X, BarChart3, AlertTriangle, Umbrella, HeartPulse, ListTodo, FileDown, Users } from "lucide-react";
+import { ChevronLeft, Pencil, Check, Loader2, Filter, CalendarDays, ListChecks, Paperclip, Flag, History, X, BarChart3, AlertTriangle, Umbrella, HeartPulse, CalendarX, ListTodo, FileDown, Users } from "lucide-react";
 import type { ModuleDef, SubModuleDef } from "@/lib/modules";
 import { useAuth } from "@/lib/auth";
 import { ROLE_LABELS, TECHNICIAN_PAY_ROLES, normalizeRole, isTechScopeSubject, isTechScopedViewer } from "@/lib/roleLabels";
@@ -52,6 +52,7 @@ import { EmployeeAttendanceStatusTab } from "@/components/EmployeeAttendanceStat
 import { VisitExceptionReportTab } from "@/components/VisitExceptionReportTab";
 import { ExceptionReportsTab } from "@/components/ExceptionReportsTab";
 import { ExceededTimeCorrectionsTab } from "@/components/ExceededTimeCorrectionsTab";
+import { SickDaysOffAlertsTab } from "@/components/SickDaysOffAlertsTab";
 import { useAttention, badgeText } from "@/lib/attention";
 import { HolidayCalendarTab } from "@/components/HolidayCalendarTab";
 import { AttachmentPreviewModal } from "@/components/AttachmentPreviewModal";
@@ -169,7 +170,19 @@ export function AbsentListPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef
   const [attendanceStatusUnlocked, setAttendanceStatusUnlocked] = useState(false);
   const attendanceStatusOpen = attendanceStatusUnlocked || !needsPassword(ATTENDANCE_STATUS_GATE, passwordCheckRows);
   const [view, setView] = useState<"list" | "calendar" | "ptoManagement" | "exceptionReports" | "holidays" | "visitExceptions" | "exceededSickDays" | "pendingExplanations" | "attendanceStatus">("list");
-  const [exceededTab, setExceededTab] = useState<"sickDays" | "timeCorrections">("sickDays");
+  const [exceededTab, setExceededTab] = useState<"sickDays" | "timeCorrections" | "sickDaysOff">("sickDays");
+  // Sick & Days Off alerts (0509): HR / Admin / Super Admin for everyone (and mark Reviewed); the Technical Assistant Director for technicians, view only.
+  const heldRoleCodes = [role, ...(extraRoles ?? [])].filter(Boolean).map((r) => normalizeRole(r as string));
+  const canMarkAlerts = heldRoleCodes.some((r) => ["ADMIN", "HR", "HR_MANAGER", "SUPERADMIN", "SUPERSUPERADMIN"].includes(r));
+  const canSeeAlerts = canMarkAlerts || techScoped;
+  // Home's "People with 5 sick days or 3+ days off" chip opens this page with ?view=sick-days-off.
+  const routeView = ((useSearch({ strict: false }) as { view?: string }) ?? {}).view;
+  useEffect(() => {
+    if (routeView === "sick-days-off" && canSeeAlerts) {
+      setView("exceededSickDays");
+      setExceededTab("sickDaysOff");
+    }
+  }, [routeView, canSeeAlerts]);
   // What's waiting per tab (shared with Home's attention strip) — red badges on the tabs.
   const tabCounts = useAttention()?.tabCounts ?? {};
   const tabBadge = (key: string) => {
@@ -1278,7 +1291,20 @@ export function AbsentListPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef
               <History className="h-3.5 w-3.5" /> Time Corrections
               {tabBadge("timeCorrections")}
             </button>
+            {canSeeAlerts && (
+              <button
+                type="button"
+                onClick={() => setExceededTab("sickDaysOff")}
+                className={`btn btn-sm ${exceededTab === "sickDaysOff" ? "bg-primary/20 text-primary" : ""}`}
+              >
+                <CalendarX className="h-3.5 w-3.5" /> Sick &amp; Days Off
+                {tabBadge("sickDaysOff")}
+              </button>
+            )}
           </div>
+        )}
+        {view === "exceededSickDays" && exceededTab === "sickDaysOff" && canSeeAlerts && (
+          <SickDaysOffAlertsTab profiles={profiles} people={visibleProfiles} techOnly={!canMarkAlerts && techScoped} canMark={canMarkAlerts} />
         )}
         {view === "exceededSickDays" && exceededTab === "timeCorrections" && <ExceededTimeCorrectionsTab profiles={visibleProfiles} canExempt={[role, ...(extraRoles ?? [])].some((r) => ["ADMIN", "HR", "HR_MANAGER", "SUPERADMIN"].includes(normalizeRole(r)))} myName={displayName || ""} myProfileId={myProfileId} />}
         {view === "exceededSickDays" && exceededTab === "sickDays" && (

@@ -13,6 +13,10 @@
  *  - HR / Admin / Super Admin / Finance: company-wide pending PTO and time
  *    corrections, plus anyone over the monthly correction limit
  *    (Admin / HR / Super Admin).
+ *  - HR / Admin / Super Admin (everyone) and the Technical Assistant
+ *    Director (technicians): people with 5+ sick days this sick-leave year
+ *    or 3+ working days off in a row, until marked Reviewed
+ *    (lib/attendanceAlerts.ts, migration 0509).
  *  - HR / Admin / Super Admin: people who finished every form on Staff Form
  *    Checklist since this viewer last opened it.
  *  - Trainee days waiting on approval: HR / Admin / Super Admin / Finance see
@@ -28,7 +32,7 @@ import { findPersonByName } from "@/lib/personName";
 import { useEffect, useState } from "react";
 import { useAuth } from "@/lib/auth";
 import { canAccessSubmodule } from "@/lib/submoduleAccess";
-import { isAttendanceFullAccessRole, isAttendanceManagerTierRole, normalizeRole } from "@/lib/roleLabels";
+import { isAttendanceFullAccessRole, isAttendanceManagerTierRole, isTechScopedViewer, normalizeRole } from "@/lib/roleLabels";
 import { getTraineeDaysAwaitingApproval } from "@/lib/supabase/traineeTimecards";
 import { getCompanyUsers, type ProfileRow } from "@/lib/supabase/users";
 import { isOnCorrectionLimitList } from "@/lib/correctionLimitGroups";
@@ -48,7 +52,7 @@ import { getAccountingCoachingWaitingCount } from "@/lib/supabase/accountingCoac
 /** Corrections allowed per person per month (Exceeded → Time Corrections). */
 export const MAX_CORRECTIONS_PER_MONTH = 2;
 
-export type AttentionKind = "pto" | "sick" | "corrections" | "disputes" | "trainee" | "over-limit" | "coaching" | "accounting-coaching" | "forms-complete" | "wage-adjust" | "notifications" | "messages";
+export type AttentionKind = "pto" | "sick" | "corrections" | "disputes" | "trainee" | "over-limit" | "attendance-alert" | "coaching" | "accounting-coaching" | "forms-complete" | "wage-adjust" | "notifications" | "messages";
 export type AttentionTone = "warn" | "alert" | "info" | "good";
 
 export interface AttentionItem {
@@ -283,6 +287,32 @@ async function compute(who: Who): Promise<Attention> {
         title: `More than ${MAX_CORRECTIONS_PER_MONTH} corrections this month — Exceeded → Time Corrections`,
         to: absentPage,
       });
+  }
+
+  // 5+ sick days this sick-leave year, or 3+ working days off in a row (sick / Unnoticed), until marked
+  // Reviewed — HR / Admin / Super Admin for everyone, the Technical Assistant Director for technicians.
+  const alertsTechOnly = !heldRoles.some((r) => LIMIT_ROLES.has(r)) && isTechScopedViewer(role, extra, "hr");
+  if (absentPage && (heldRoles.some((r) => LIMIT_ROLES.has(r)) || alertsTechOnly)) {
+    const loaded = await import("@/lib/supabase/attendanceAlerts")
+      .then((m) => m.loadAttendanceAlerts({ techOnly: alertsTechOnly, profiles }))
+      .catch(() => null);
+    if (loaded) {
+      const waiting = new Set(loaded.alerts.filter((a) => !loaded.reviews?.has(a.key)).map((a) => a.profileId)).size;
+      if (waiting > 0) {
+        bump(absentPage, waiting);
+        tabCounts["absent-list:exceeded"] = (tabCounts["absent-list:exceeded"] ?? 0) + waiting;
+        tabCounts["absent-list:sickDaysOff"] = waiting;
+        items.push({
+          kind: "attendance-alert",
+          count: waiting,
+          label: waiting === 1 ? "Person with 5 sick days or 3+ days off" : "People with 5 sick days or 3+ days off",
+          tone: "alert",
+          title: "5+ sick days this sick-leave year, or 3+ working days off in a row (sick or Unnoticed) — Absent List → Exceeded → Sick & Days Off",
+          to: absentPage,
+          search: { view: "sick-days-off" },
+        });
+      }
+    }
   }
 
   // Coaching logs to fill in / sign (the person coached) or to sign (the coach).

@@ -417,7 +417,7 @@ function mapRow(row: any): PtoRequestRow {
 const PAGE_SIZE = 1000;
 
 /** All PTO requests for the caller's company (RLS-scoped), newest first. */
-export async function getCompanyPtoRequests(opts: { pendingOnly?: boolean } = {}): Promise<PtoRequestRow[]> {
+export async function getCompanyPtoRequests(opts: { pendingOnly?: boolean; ptoType?: PtoType; endOnOrAfter?: string } = {}): Promise<PtoRequestRow[]> {
   const all: PtoRequestRow[] = [];
   let select = SELECT_COLUMNS_WITH_NOTES;
   for (let from = 0; ; from += PAGE_SIZE) {
@@ -425,6 +425,9 @@ export async function getCompanyPtoRequests(opts: { pendingOnly?: boolean } = {}
       let q = supabase.from("pto_requests").select(cols).not("profile_id", "is", null);
       // Home / badges only count what's waiting — no need for the whole history.
       if (opts.pendingOnly) q = q.eq("status", "pending");
+      // Sick / days-off alerts only need sick requests that end inside the last year.
+      if (opts.ptoType) q = q.eq("pto_type", opts.ptoType);
+      if (opts.endOnOrAfter) q = q.gte("end_date", opts.endOnOrAfter);
       return q.order("created_at", { ascending: false }).range(from, from + PAGE_SIZE - 1);
     };
     let { data, error } = await runQuery(select);

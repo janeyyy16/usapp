@@ -7,7 +7,7 @@
  */
 import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
-import { Bell, BadgeCheck, CalendarClock, CheckCheck, ClipboardCheck, ClipboardEdit, Flag, GraduationCap, HeartPulse, MessageCircle, PartyPopper, TicketCheck, TrendingUp } from "lucide-react";
+import { Bell, BadgeCheck, CalendarClock, CalendarX, CheckCheck, ClipboardCheck, ClipboardEdit, Flag, GraduationCap, HeartPulse, MessageCircle, PartyPopper, TicketCheck, TrendingUp } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { normalizeRole } from "@/lib/roleLabels";
 import { useAttention, badgeText, type AttentionItem, type AttentionKind, type AttentionTone } from "@/lib/attention";
@@ -23,6 +23,7 @@ const ICONS: Record<AttentionKind | "parts-done", ReactNode> = {
   disputes: <TicketCheck />,
   trainee: <GraduationCap />,
   "over-limit": <Flag />,
+  "attendance-alert": <CalendarX />,
   coaching: <ClipboardCheck />,
   "accounting-coaching": <ClipboardCheck />,
   "forms-complete": <BadgeCheck />,
