@@ -15,7 +15,9 @@ import {
   getMyProfileSchedule,
   splitRegularOvertimeWeekly,
   CSR_WEEKLY_OVERTIME_THRESHOLD,
+  resolveScheduledNetHours,
 } from "@/lib/supabase/timecards";
+import { paidHolidayDates, todayCentralISO } from "@/lib/holidayPay";
 import { getCompanyHolidaysInRange } from "@/lib/supabase/companyHolidays";
 import { getPendingCorrectionsInRange } from "@/lib/supabase/timecardCorrections";
 import { getCompanyPtoRequests } from "@/lib/supabase/pto";
@@ -91,6 +93,26 @@ export async function loadPayslipDailyRows(opts: {
         amount: regular * rate + overtime * rate * 1.5,
       };
     });
+  // Non-worked paid holidays — same rule as payroll (AccountingDashboard's
+  // holiday loop): office staff only (main role), not a worked day or rest
+  // day, and the holiday is set Paid for the pay type in effect that day.
+  if (!paysAsTechnician(role)) {
+    const compOn = (date: string): "hourly" | "fixed" => {
+      const e = entryEffectiveOn(rateHistory, date);
+      return (e ? e.compensationType : payslip.compensationType) === "fixed" ? "fixed" : "hourly";
+    };
+    const netHours = resolveScheduledNetHours(schedule?.requiredCheckIn || "", schedule?.requiredCheckOut || "", schedule?.workingHours, schedule?.mealMinutes);
+    const dates = paidHolidayDates(holidays, payslip.periodStart, payslip.periodEnd, schedule?.offDays ?? [], rows.map((r) => r.date), compOn, todayCentralISO());
+    for (const date of dates) {
+      const fixed = compOn(date) === "fixed";
+      if (!fixed && netHours <= 0) continue;
+      const effective = entryEffectiveOn(rateHistory, date);
+      const rate = effective ? (effective.compensationType === "hourly" ? effective.hourlyRate : 0) : payslip.hourlyRate;
+      const hours = fixed ? 0 : netHours;
+      rows.push({ date, clockIn: "", clockOut: "", mealStart: "", mealEnd: "", hours, rate, amount: hours * rate, paidHoliday: true });
+    }
+    rows.sort((a, b) => a.date.localeCompare(b.date));
+  }
   return { rows, schedule };
 }
 
@@ -112,8 +134,10 @@ export function assemblePayslipData(opts: {
   periodNote: string | null | undefined;
 }): EmployeePayslipData {
   const { payslip, dailyRows, schedule } = opts;
-  const counts = dailyRows.length;
+  const workedRows = dailyRows.filter((r) => !r.paidHoliday);
+  const counts = workedRows.length;
   const totalHours = dailyRows.reduce((s, r) => s + r.hours, 0);
+  const workedHours = workedRows.reduce((s, r) => s + r.hours, 0);
   const offDays = offDaysInRange(opts.offDays, payslip.periodStart, payslip.periodEnd);
   const ptoUsed = ptoDaysInRange(opts.ptoRequests, payslip.periodStart, payslip.periodEnd, false);
   const sickLeave = ptoDaysInRange(opts.ptoRequests, payslip.periodStart, payslip.periodEnd, true);
@@ -135,7 +159,7 @@ export function assemblePayslipData(opts: {
     annualSalary: payslip.annualSalary,
     counts,
     totalHours,
-    average: counts > 0 ? totalHours / counts : 0,
+    average: counts > 0 ? workedHours / counts : 0,
     offDays,
     ptoUsed,
     sickLeave,
