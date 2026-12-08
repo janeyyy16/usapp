@@ -3965,7 +3965,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
       // company figure while the gross was the state total (Bradley Hollowell
       // 11/08–11/21: $302.12 shown vs $600.57 paid).
       const stateApplied = row.isTechPortion && row.compensationType !== "fixed" && row.techHourlyPay - row.techHourlyPayCompanyOnly > 0.005;
-      return attendanceRows
+      const workedRows: PayslipDailyRow[] = attendanceRows
         .filter((r) => r.hoursWorked > 0)
         .map((r) => {
           const { regular, overtime } = split.get(r.date) ?? { regular: r.hoursWorked, overtime: 0 };
@@ -3984,10 +3984,24 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
             state: stateByDate.get(r.date) ?? null,
           };
         });
+      // Non-worked paid holidays — the same days payroll already pays
+      // (dailyHoursByEmployeeId's paidHoliday entries). Without these the
+      // payslip total included the holiday but the table never showed it.
+      const workedDates = new Set(workedRows.map((r) => r.date));
+      const holidayRows: PayslipDailyRow[] = (dailyHoursByEmployeeId.get(emp.id) ?? [])
+        .filter((d) => d.paidHoliday && d.date >= genStart && d.date <= genEnd && !workedDates.has(d.date))
+        .map((d) => {
+          const rate = hourlyRateOnDate(emp.id, d.date, row.hourlyRateUSD);
+          const hours = d.regular + d.overtime;
+          return { date: d.date, clockIn: "", clockOut: "", mealStart: "", mealEnd: "", hours, rate, amount: hours * rate, state: null, paidHoliday: true };
+        });
+      return [...workedRows, ...holidayRows].sort((a, b) => a.date.localeCompare(b.date));
     })();
-    const counts = dailyRows.length;
+    // Duty days / average are worked days only; Hours includes paid holiday hours (hourly), matching Total Hours.
+    const workedDailyRows = dailyRows.filter((r) => !r.paidHoliday);
+    const counts = workedDailyRows.length;
     const totalHours = dailyRows.reduce((s, r) => s + r.hours, 0);
-    const average = counts > 0 ? totalHours / counts : 0;
+    const average = counts > 0 ? workedDailyRows.reduce((s, r) => s + r.hours, 0) / counts : 0;
     const myPtoRequests = ptoRequests.filter((r) => r.profileId === row.employee.id);
     const offDays = offDaysInRange(row.employee.offDays ?? [], genStart, genEnd);
     const ptoUsed = ptoDaysInRange(myPtoRequests, genStart, genEnd, false);

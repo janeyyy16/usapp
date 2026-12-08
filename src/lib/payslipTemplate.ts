@@ -29,6 +29,8 @@ export interface PayslipDailyRow {
   amount: number;
   /** State worked that day (from the timecard), shown when `showState` is set. */
   state?: string | null;
+  /** A non-worked paid holiday (same days payroll pays): no punches, shown as "Paid Holiday". Not a duty day. */
+  paidHoliday?: boolean;
 }
 
 export interface EmployeePayslipData {
@@ -437,11 +439,11 @@ export function renderPayslipBodyHtml(employee: EmployeePayslipData): string {
           <tr>
             <td>${r.date}</td>
             ${employee.showState ? `<td>${escapeText(r.state || "—")}</td>` : ""}
-            <td>${formatClockTime(r.clockIn)}</td>
+            ${r.paidHoliday ? `<td colspan="4" style="font-weight: 600; color: #7e22ce;">Paid Holiday</td>` : `<td>${formatClockTime(r.clockIn)}</td>
             <td>${formatClockTime(r.mealStart)}</td>
             <td>${formatClockTime(r.mealEnd)}</td>
-            <td>${formatClockTime(r.clockOut)}</td>
-            <td class="amount">${r.hours.toFixed(3)}</td>
+            <td>${formatClockTime(r.clockOut)}</td>`}
+            <td class="amount">${r.paidHoliday && isFixedSalary ? "&mdash;" : r.hours.toFixed(3)}</td>
             ${techPage ? "" : `<td class="amount">${isFixedSalary ? "Fixed salary" : `$${r.rate.toFixed(2)}`}</td>
             <td class="amount">${isFixedSalary ? "&mdash;" : `$${r.amount.toFixed(2)}`}</td>`}
           </tr>
