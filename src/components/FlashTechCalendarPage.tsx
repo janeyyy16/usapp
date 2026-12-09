@@ -1480,7 +1480,8 @@ export function FlashTechCalendarPage({ mod, sub, embedded }: Props) {
                     className="glass-input mt-1 w-full"
                   >
                     <option value="">Select branch…</option>
-                    {ALL_BRANCHES.filter((b) => b !== form.destinationLocation).map((b) => (
+                    {/* Every branch in both lists: the same branch as Destination is allowed (an extended stay). */}
+                    {ALL_BRANCHES.map((b) => (
                       <option key={b} value={b}>{b}</option>
                     ))}
                   </select>
@@ -1493,11 +1494,14 @@ export function FlashTechCalendarPage({ mod, sub, embedded }: Props) {
                     className="glass-input mt-1 w-full"
                   >
                     <option value="">Select branch…</option>
-                    {ALL_BRANCHES.filter((b) => b !== form.originLocation).map((b) => (
+                    {ALL_BRANCHES.map((b) => (
                       <option key={b} value={b}>{b}</option>
                     ))}
                   </select>
                 </div>
+                {form.originLocation && form.originLocation === form.destinationLocation && (
+                  <p className="col-span-2 -mt-1 text-[11px] text-sky-300">Same origin and destination — an extended stay at {form.originLocation}.</p>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-3">
