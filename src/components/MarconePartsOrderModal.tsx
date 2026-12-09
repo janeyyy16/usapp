@@ -47,6 +47,8 @@ export interface MarconePartsOrderModalProps {
   parts: MarconePartLine[];
   ticketNo: string;
   defaultShipTo: ShipToAddress;
+  /** The ticket's customer as a Ship-To ("to Customer Home"); null when the ticket has no customer address. */
+  customerShipTo?: ShipToAddress | null;
   addressBook: AddressBookEntry[];
   /** Resolve handler for Place Order. Throws on failure. */
   onPlaceOrder: (payload: MarconeOrderPayload) => Promise<void>;
@@ -107,6 +109,7 @@ export function MarconePartsOrderModal({
   parts,
   ticketNo,
   defaultShipTo,
+  customerShipTo = null,
   addressBook,
   onPlaceOrder,
   vendor = "Marcone",
@@ -123,6 +126,9 @@ export function MarconePartsOrderModal({
   const [shipMethod, setShipMethod] = useState<string>("");
   const [selectedAddressId, setSelectedAddressId] = useState<string>("");
   const [shipTo, setShipTo] = useState<ShipToAddress>(defaultShipTo);
+  // "to Customer Home": the customer's name / address / phone go in the Ship To fields; unticking puts back what was there.
+  const [toCustomerHome, setToCustomerHome] = useState(false);
+  const [beforeCustomer, setBeforeCustomer] = useState<{ shipTo: ShipToAddress; addressId: string } | null>(null);
   const [isPlacing, setIsPlacing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [attempted, setAttempted] = useState(false);
@@ -149,6 +155,8 @@ export function MarconePartsOrderModal({
     setShipMethod("");
     setSelectedAddressId("");
     setShipTo({ ...defaultShipTo, email: DEFAULT_ORDER_EMAIL });
+    setToCustomerHome(false);
+    setBeforeCustomer(null);
     setIsPlacing(false);
     setError(null);
     setAttempted(false);
@@ -226,7 +234,25 @@ export function MarconePartsOrderModal({
       ),
     );
 
+  const toggleCustomerHome = (on: boolean) => {
+    if (on) {
+      if (!customerShipTo) return;
+      setBeforeCustomer({ shipTo, addressId: selectedAddressId });
+      // Keep the order email (logistics by default) — only the recipient and where it goes change.
+      setShipTo((prev) => ({ ...customerShipTo, email: prev.email || DEFAULT_ORDER_EMAIL }));
+      setSelectedAddressId("");
+    } else if (beforeCustomer) {
+      setShipTo((prev) => ({ ...beforeCustomer.shipTo, email: prev.email || beforeCustomer.shipTo.email }));
+      setSelectedAddressId(beforeCustomer.addressId);
+      setBeforeCustomer(null);
+    }
+    setToCustomerHome(on);
+  };
+
   const pickAddress = (id: string) => {
+    // A saved address replaces the customer's.
+    setToCustomerHome(false);
+    setBeforeCustomer(null);
     setSelectedAddressId(id);
     const entry = addressBook.find((a) => a.id === id);
     // Keep the order email (logistics by default) when switching addresses.
@@ -413,9 +439,23 @@ export function MarconePartsOrderModal({
           <input
             value={shipTo.name}
             onChange={(e) => updateShipTo("name", e.target.value)}
-            className={`col-span-3 rounded border bg-slate-950 px-2 py-1 text-white focus:outline-none focus:border-blue-500 ${attempted && !shipTo.name.trim() ? "border-rose-500/50" : "border-white/15"}`}
+            className={`rounded border bg-slate-950 px-2 py-1 text-white focus:outline-none focus:border-blue-500 ${attempted && !shipTo.name.trim() ? "border-rose-500/50" : "border-white/15"}`}
             placeholder="Recipient name"
           />
+          <span />
+          <label
+            className={`inline-flex items-center gap-2 text-sm ${customerShipTo ? "cursor-pointer text-slate-200" : "cursor-not-allowed text-slate-500"}`}
+            title={customerShipTo ? "Ship to the customer: fills Ship To Name, address and phone from the ticket" : "This ticket has no customer address"}
+          >
+            <input
+              type="checkbox"
+              checked={toCustomerHome}
+              disabled={!customerShipTo}
+              onChange={(e) => toggleCustomerHome(e.target.checked)}
+              className="h-4 w-4 accent-blue-500"
+            />
+            to Customer Home
+          </label>
 
           {/* Row: Ship To (5 cells) */}
           <label className="text-slate-400 uppercase text-[10px] tracking-wide">Ship To*</label>

@@ -2660,6 +2660,27 @@ function TicketDetailsPage() {
     });
   }, [partAddressBook, ticket?.location, currentUserEmail]);
 
+  // "to Customer Home" on the Marcone / Encompass Parts Order popup: the
+  // ticket's customer as the Ship-To (name, address, phone — digits only, as
+  // the branch phones are). Null when the ticket has no customer address.
+  const customerShipTo = useMemo<ShipToAddress | null>(() => {
+    if (!ticket) return null;
+    const name = [ticket.firstName, ticket.lastName].filter(Boolean).join(" ").trim() || String((ticket as any).customer ?? "").trim();
+    const street1 = String(ticket.address ?? "").trim();
+    if (!street1) return null;
+    const phone = String(ticket.homePhone || ticket.cellPhone || (ticket as any).phone || "").replace(/\D/g, "");
+    return {
+      name,
+      street1,
+      street2: String(ticket.address2 ?? "").trim(),
+      city: String(ticket.city ?? "").trim(),
+      state: String(ticket.state ?? "").trim().toUpperCase(),
+      zip: String(ticket.zip ?? "").trim(),
+      phone,
+      email: "",
+    };
+  }, [ticket?.firstName, ticket?.lastName, ticket?.address, ticket?.address2, ticket?.city, ticket?.state, ticket?.zip, ticket?.homePhone, ticket?.cellPhone]);
+
 
   // Compute DRIVING miles from the office to this ticket's address (shared
   // with Need Claim List's bulk version — see computeOfficeDistanceMiles in
@@ -10399,6 +10420,7 @@ function TicketDetailsPage() {
         }))}
         ticketNo={ticketNo}
         defaultShipTo={defaultShipTo}
+        customerShipTo={customerShipTo}
         addressBook={partAddressBook}
         onPlaceOrder={handleMarconePlaceOrder}
         vendor="Marcone"
@@ -10421,6 +10443,7 @@ function TicketDetailsPage() {
         }))}
         ticketNo={ticketNo}
         defaultShipTo={defaultShipTo}
+        customerShipTo={customerShipTo}
         addressBook={partAddressBook}
         onPlaceOrder={handleEncompassPlaceOrder}
         vendor="Encompass"
