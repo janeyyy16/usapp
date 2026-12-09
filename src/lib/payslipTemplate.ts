@@ -31,7 +31,12 @@ export interface PayslipDailyRow {
   state?: string | null;
   /** A non-worked paid holiday (same days payroll pays): no punches, shown as "Paid Holiday". Not a duty day. */
   paidHoliday?: boolean;
+  /** A non-worked paid leave day (shown as "Paid Leave"): no punches, the label is shown in place of the times. Not a duty day. */
+  leaveLabel?: string;
 }
+
+/** A paid holiday or paid leave row — no punches, not a duty day. */
+export const isNonWorkedPayslipRow = (r: PayslipDailyRow): boolean => !!r.paidHoliday || !!r.leaveLabel;
 
 export interface EmployeePayslipData {
   name: string;
@@ -439,7 +444,7 @@ export function renderPayslipBodyHtml(employee: EmployeePayslipData): string {
           <tr>
             <td>${r.date}</td>
             ${employee.showState ? `<td>${escapeText(r.state || "—")}</td>` : ""}
-            ${r.paidHoliday ? `<td colspan="4" style="font-weight: 600; color: #7e22ce;">Paid Holiday</td>` : `<td>${formatClockTime(r.clockIn)}</td>
+            ${r.leaveLabel ? `<td colspan="4" style="font-weight: 600; color: #0369a1;">${escapeText(r.leaveLabel)}</td>` : r.paidHoliday ? `<td colspan="4" style="font-weight: 600; color: #7e22ce;">Paid Holiday</td>` : `<td>${formatClockTime(r.clockIn)}</td>
             <td>${formatClockTime(r.mealStart)}</td>
             <td>${formatClockTime(r.mealEnd)}</td>
             <td>${formatClockTime(r.clockOut)}</td>`}

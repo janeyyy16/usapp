@@ -20,7 +20,7 @@ import {
 import { paidHolidayDates, todayCentralISO } from "@/lib/holidayPay";
 import { getCompanyHolidaysInRange } from "@/lib/supabase/companyHolidays";
 import { getPendingCorrectionsInRange } from "@/lib/supabase/timecardCorrections";
-import { getCompanyPtoRequests } from "@/lib/supabase/pto";
+import { getCompanyPtoRequests, isPaidPtoType, type PtoType } from "@/lib/supabase/pto";
 import { getSalaryHistory, entryEffectiveOn, payRateHistory } from "@/lib/supabase/salary";
 import { getMyFullProfile, getProfileEmployeeInfo } from "@/lib/supabase/users";
 import { getMyPayrollNotes } from "@/lib/supabase/payrollNotes";
@@ -31,6 +31,7 @@ import {
   formatClockTime,
   offDaysInRange,
   ptoDaysInRange,
+  isNonWorkedPayslipRow,
   renderPayslipBodyHtml,
   type EmployeePayslipData,
   type PayslipDailyRow,
@@ -61,6 +62,21 @@ export async function loadPayslipDailyRows(opts: {
   const rateHistory = payRateHistory(salaryHistory, paysAsTechnician(role));
   const holidays = await getCompanyHolidaysInRange(payslip.periodStart, payslip.periodEnd).catch(() => []);
   const pendingCorrections = await getPendingCorrectionsInRange(payslip.periodStart, payslip.periodEnd).catch(() => []);
+  // Approved leave — paid leave days (e.g. Vacation) become their own payslip
+  // rows, same as payroll; technicians see Paid Leave on their activity report.
+  const isOfficePayslip = !paysAsTechnician(role);
+  const paidLeaveDates = new Map<string, PtoType>();
+  const unpaidLeaveDates = new Map<string, PtoType>();
+  if (isOfficePayslip) {
+    const pto = await getCompanyPtoRequests().catch(() => []);
+    for (const r of pto) {
+      if (r.profileId !== profileId || r.status !== "approved") continue;
+      const target = isPaidPtoType(r.ptoType) ? paidLeaveDates : unpaidLeaveDates;
+      for (let d = new Date(`${r.startDate}T00:00:00`); d <= new Date(`${r.endDate}T00:00:00`); d.setDate(d.getDate() + 1)) {
+        target.set(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`, r.ptoType);
+      }
+    }
+  }
   const attendance = await getAttendanceForRange(profileId, payslip.periodStart, payslip.periodEnd, {
     requiredCheckIn: schedule?.requiredCheckIn,
     requiredCheckOut: schedule?.requiredCheckOut,
@@ -69,9 +85,13 @@ export async function loadPayslipDailyRows(opts: {
     daysOff: schedule?.offDays,
     holidayDates: holidays.map((h) => h.date),
     pendingCorrectionDates: pendingCorrections.filter((c) => c.profileId === profileId).map((c) => c.workDate),
+    paidLeaveDates,
+    unpaidLeaveDates,
   });
+  // Leave days are added after the worked weekly split (as payroll does), so they never create overtime.
+  const isLeaveRow = (r: (typeof attendance)[number]) => r.status === "paid-leave";
   const split = splitRegularOvertimeWeekly(
-    attendance.map((r) => ({ date: r.date, rawHours: r.hoursWorked })),
+    attendance.filter((r) => !isLeaveRow(r)).map((r) => ({ date: r.date, rawHours: r.hoursWorked })),
     {},
     8,
     CSR_WEEKLY_OVERTIME_THRESHOLD,
@@ -82,6 +102,9 @@ export async function loadPayslipDailyRows(opts: {
       const { regular, overtime } = split.get(r.date) ?? { regular: r.hoursWorked, overtime: 0 };
       const effective = entryEffectiveOn(rateHistory, r.date);
       const rate = effective ? (effective.compensationType === "hourly" ? effective.hourlyRate : 0) : payslip.hourlyRate;
+      if (isLeaveRow(r)) {
+        return { date: r.date, clockIn: "", clockOut: "", mealStart: "", mealEnd: "", hours: r.hoursWorked, rate, amount: r.hoursWorked * rate, leaveLabel: "Paid Leave" };
+      }
       return {
         date: r.date,
         clockIn: r.clockIn,
@@ -134,7 +157,7 @@ export function assemblePayslipData(opts: {
   periodNote: string | null | undefined;
 }): EmployeePayslipData {
   const { payslip, dailyRows, schedule } = opts;
-  const workedRows = dailyRows.filter((r) => !r.paidHoliday);
+  const workedRows = dailyRows.filter((r) => !isNonWorkedPayslipRow(r));
   const counts = workedRows.length;
   const totalHours = dailyRows.reduce((s, r) => s + r.hours, 0);
   const workedHours = workedRows.reduce((s, r) => s + r.hours, 0);
