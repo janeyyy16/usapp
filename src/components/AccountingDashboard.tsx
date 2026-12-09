@@ -125,7 +125,7 @@ import { listTicketPhotos, hasTicketPhotos, type TicketPhoto } from "@/lib/fireb
 import { captureHtmlToPdfBlob, captureHtmlPagesToPdfBlob, blobToBase64 } from "@/lib/pdfCapture";
 import { PayslipPreviewModal } from "@/components/PayslipPreviewModal";
 import { computeStateHourlyMatch } from "@/lib/stateHourlyMatch";
-import { renderPayslipBodyHtml, renderTechActivitySummaryPageHtml, PAYSLIP_STYLES, formatClockTime, offDaysInRange, ptoDaysInRange, type PayslipDailyRow, type EmployeePayslipData } from "@/lib/payslipTemplate";
+import { renderPayslipBodyHtml, renderTechActivitySummaryPageHtml, PAYSLIP_STYLES, formatClockTime, offDaysInRange, ptoDaysInRange, isNonWorkedPayslipRow, type PayslipDailyRow, type EmployeePayslipData } from "@/lib/payslipTemplate";
 import { ActivityLogPanel } from "@/components/ActivityLogPanel";
 import { NewPromotionsButton } from "@/components/NewPromotionsButton";
 import { NewHiresFormsButton } from "@/components/NewHiresFormsButton";
@@ -3995,10 +3995,20 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
           const hours = d.regular + d.overtime;
           return { date: d.date, clockIn: "", clockOut: "", mealStart: "", mealEnd: "", hours, rate, amount: hours * rate, state: null, paidHoliday: true };
         });
-      return [...workedRows, ...holidayRows].sort((a, b) => a.date.localeCompare(b.date));
+      // Paid leave (e.g. Vacation) — the same days payroll already pays
+      // (dailyHoursByEmployeeId's paidLeave entries). Office payslips only:
+      // technicians already see Paid Leave on their Tech Activity Report page.
+      const leaveRows: PayslipDailyRow[] = row.isTechPortion ? [] : (dailyHoursByEmployeeId.get(emp.id) ?? [])
+        .filter((d) => d.paidLeave && d.date >= genStart && d.date <= genEnd && !workedDates.has(d.date))
+        .map((d) => {
+          const rate = hourlyRateOnDate(emp.id, d.date, row.hourlyRateUSD);
+          const hours = d.regular + d.overtime;
+          return { date: d.date, clockIn: "", clockOut: "", mealStart: "", mealEnd: "", hours, rate, amount: hours * rate, state: null, leaveLabel: "Paid Leave" };
+        });
+      return [...workedRows, ...holidayRows, ...leaveRows].sort((a, b) => a.date.localeCompare(b.date));
     })();
-    // Duty days / average are worked days only; Hours includes paid holiday hours (hourly), matching Total Hours.
-    const workedDailyRows = dailyRows.filter((r) => !r.paidHoliday);
+    // Duty days / average are worked days only; Hours includes paid holiday / leave hours, matching Total Hours.
+    const workedDailyRows = dailyRows.filter((r) => !isNonWorkedPayslipRow(r));
     const counts = workedDailyRows.length;
     const totalHours = dailyRows.reduce((s, r) => s + r.hours, 0);
     const average = counts > 0 ? workedDailyRows.reduce((s, r) => s + r.hours, 0) / counts : 0;
