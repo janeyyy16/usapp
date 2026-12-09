@@ -399,6 +399,15 @@ export interface StatementPartRef {
   invoiceNo: string;
   creditNo: string;
   raNo: string;
+  /** For the part invoices list (partInvoiceRows): when it was invoiced / ordered, the API's credit stamp and source, cost. */
+  invoiceDate?: string;
+  poDate?: string;
+  creditedAt?: string;
+  creditSource?: string;
+  creditAmount?: number | null;
+  description?: string;
+  price?: number;
+  qty?: number;
 }
 
 export interface StatementTicketRef {
@@ -505,6 +514,248 @@ export function matchStatementLines(
     if (m && from && !m.tickets.length) out.set(statementLineKey(l), { ...m, tickets: from.tickets, branch: m.branch || from.branch });
   }
   return out;
+}
+
+// ── Credits lined up with invoices ──────────────────────────────────────
+
+/** How a credit was lined up with an invoice — best first. */
+export type CreditLinkVia = "part" | "ra" | "po" | "ticket";
+
+export const CREDIT_LINK_LABEL: Record<CreditLinkVia, string> = {
+  part: "same AHS part (its Credit #)",
+  ra: "returned part (its RA #)",
+  po: "same PO #",
+  ticket: "same ticket",
+};
+
+export interface LinedUpCredit {
+  credit: StatementLine;
+  /** Part of the credit applied to this invoice (positive). */
+  amount: number;
+  via: CreditLinkVia;
+}
+
+/**
+ * credited  — the credits lined up cover what's open on the invoice
+ * partly    — some credit lined up, some still owed
+ * none      — no credit lined up: still owed (paid or credited later, it drops off the statement)
+ */
+export type InvoiceCreditState = "credited" | "partly" | "none";
+
+export const INVOICE_CREDIT_STATE_LABEL: Record<InvoiceCreditState, string> = {
+  credited: "Credited",
+  partly: "Partly credited",
+  none: "Not credited",
+};
+
+export interface InvoiceLineup {
+  invoice: StatementLine;
+  credits: LinedUpCredit[];
+  /** Credit lined up (positive). */
+  credited: number;
+  /** Open on the invoice less the credit lined up — never below 0. */
+  remaining: number;
+  state: InvoiceCreditState;
+}
+
+export interface CreditLineupResult {
+  /** Every invoice on a PO (shipping charges aren't lined up), by statementLineKey. */
+  invoices: Map<string, InvoiceLineup>;
+  /** Credit still not lined up with any invoice (positive), by the credit's statementLineKey. */
+  creditLeft: Map<string, number>;
+  /** The invoices each credit was lined up with, by the credit's statementLineKey. */
+  creditTo: Map<string, { invoice: StatementLine; amount: number; via: CreditLinkVia }[]>;
+}
+
+const LINK_RANK: Record<CreditLinkVia, number> = { part: 0, ra: 1, po: 2, ticket: 3 };
+
+/**
+ * Lines up the open credits with the open invoices they belong to:
+ *   part    the invoice's AHS part line carries the credit's Credit #
+ *   ra      the invoice's AHS part line carries the RA # a returned-part credit is for
+ *   po      same PO # (ticket # + branch code) on both
+ *   ticket  both tie to the same AHS ticket
+ * Each credit's amount is used once: the best links first, then oldest
+ * invoice / oldest credit first, never more than what's open on the invoice.
+ * `matches` comes from matchStatementLines (an empty map lines up by PO # only).
+ */
+export function lineUpCredits(lines: StatementLine[], matches: Map<string, StatementLineMatch>): CreditLineupResult {
+  const invoices = lines.filter((l) => statementLineType(l) === "po-invoice");
+  const credits = lines.filter((l) => l.section === "credit");
+  const left = new Map<string, number>(credits.map((c) => [statementLineKey(c), round2(Math.abs(c.openAmount))]));
+  const owed = new Map<string, number>(invoices.map((i) => [statementLineKey(i), round2(Math.max(0, i.openAmount))]));
+
+  const group = <T,>(items: T[], keys: (t: T) => string[]) => {
+    const m = new Map<string, T[]>();
+    for (const t of items) for (const k of new Set(keys(t))) if (k) (m.get(k) ?? m.set(k, []).get(k)!).push(t);
+    return m;
+  };
+  const creditsByDoc = group(credits, (c) => [c.documentNo.trim()]);
+  const creditsByRa = group(credits, (c) => [statementLineType(c) === "return" ? statementRaNo(c.description) ?? "" : ""]);
+  const creditsByPo = group(credits, (c) => [statementLineType(c) === "po-credit" ? cleanStatementPo(c.description) : ""]);
+  const creditsByTicket = group(credits, (c) => matches.get(statementLineKey(c))?.tickets.map((t) => t.id) ?? []);
+
+  type Link = { inv: StatementLine; cr: StatementLine; via: CreditLinkVia };
+  const links = new Map<string, Link>(); // best link per invoice + credit
+  const add = (inv: StatementLine, cr: StatementLine, via: CreditLinkVia) => {
+    const k = `${statementLineKey(inv)}|${statementLineKey(cr)}`;
+    const had = links.get(k);
+    if (!had || LINK_RANK[via] < LINK_RANK[had.via]) links.set(k, { inv, cr, via });
+  };
+  for (const inv of invoices) {
+    const m = matches.get(statementLineKey(inv));
+    const ownParts = m?.partVia === "invoice" ? m.parts : [];
+    for (const p of ownParts) {
+      const doc = statementInvoiceKey(p.creditNo);
+      if (doc) for (const cr of creditsByDoc.get(doc) ?? []) add(inv, cr, "part");
+      const ra = /^\d{7}$/.test(p.raNo.trim()) ? p.raNo.trim() : "";
+      if (ra) for (const cr of creditsByRa.get(ra) ?? []) add(inv, cr, "ra");
+    }
+    const po = cleanStatementPo(inv.description);
+    if (po) for (const cr of creditsByPo.get(po) ?? []) add(inv, cr, "po");
+    for (const t of m?.tickets ?? []) for (const cr of creditsByTicket.get(t.id) ?? []) add(inv, cr, "ticket");
+  }
+
+  const ordered = [...links.values()].sort(
+    (a, b) =>
+      LINK_RANK[a.via] - LINK_RANK[b.via] ||
+      a.inv.docDate.localeCompare(b.inv.docDate) ||
+      a.inv.lineNo - b.inv.lineNo ||
+      a.cr.docDate.localeCompare(b.cr.docDate) ||
+      a.cr.lineNo - b.cr.lineNo,
+  );
+  const applied = new Map<string, LinedUpCredit[]>();
+  const creditTo = new Map<string, { invoice: StatementLine; amount: number; via: CreditLinkVia }[]>();
+  for (const { inv, cr, via } of ordered) {
+    const ik = statementLineKey(inv);
+    const ck = statementLineKey(cr);
+    const amount = round2(Math.min(owed.get(ik) ?? 0, left.get(ck) ?? 0));
+    if (amount <= 0) continue;
+    owed.set(ik, round2((owed.get(ik) ?? 0) - amount));
+    left.set(ck, round2((left.get(ck) ?? 0) - amount));
+    (applied.get(ik) ?? applied.set(ik, []).get(ik)!).push({ credit: cr, amount, via });
+    (creditTo.get(ck) ?? creditTo.set(ck, []).get(ck)!).push({ invoice: inv, amount, via });
+  }
+
+  const out = new Map<string, InvoiceLineup>();
+  for (const inv of invoices) {
+    const k = statementLineKey(inv);
+    const cs = applied.get(k) ?? [];
+    const credited = round2(cs.reduce((s, c) => s + c.amount, 0));
+    const remaining = round2(Math.max(0, inv.openAmount - credited));
+    out.set(k, { invoice: inv, credits: cs, credited, remaining, state: remaining <= 0.005 ? "credited" : credited > 0 ? "partly" : "none" });
+  }
+  return { invoices: out, creditLeft: left, creditTo };
+}
+
+// ── Closed since the previous statement ─────────────────────────────────
+
+/** paid — gone from this month's statement with no credit lined up for it; credited — a credit lined up for it is gone too. */
+export type ClosedHow = "paid" | "credited";
+
+export interface ClosedInvoice {
+  /** The invoice as it was on the previous statement. */
+  invoice: StatementLine;
+  how: ClosedHow;
+}
+
+/**
+ * Invoices open on the previous statement (same account) that are gone from
+ * this one — Marcone only lists open items, so they were paid or credited.
+ * "credited" when a credit lined up with it last month (by PO #) is gone too.
+ */
+export function closedSincePrevious(prevLines: StatementLine[], lines: StatementLine[]): ClosedInvoice[] {
+  const nowDocs = new Set(lines.filter((l) => l.section === "invoice").map((l) => l.documentNo.trim()));
+  const nowCredits = new Set(lines.filter((l) => l.section === "credit").map((l) => l.documentNo.trim()));
+  const prev = lineUpCredits(prevLines, new Map());
+  const out: ClosedInvoice[] = [];
+  for (const l of prevLines) {
+    if (l.section !== "invoice" || nowDocs.has(l.documentNo.trim())) continue;
+    const lu = prev.invoices.get(statementLineKey(l));
+    const creditGone = !!lu?.credits.some((c) => !nowCredits.has(c.credit.documentNo.trim()));
+    out.push({ invoice: l, how: creditGone ? "credited" : "paid" });
+  }
+  return out.sort((a, b) => a.invoice.docDate.localeCompare(b.invoice.docDate) || a.invoice.lineNo - b.invoice.lineNo);
+}
+
+// ── Part invoices: sitting, returned or credited back ───────────────────
+
+/**
+ * credited  — credited back: the credit the hourly Marcone API check stamped on the part (credited_at),
+ *             a Credit # / credit amount entered on it, or a credit for it on the Marcone statement
+ *             (a credit document = its Credit #, or a returned-part credit for its RA #)
+ * returned  — sent back (RA - … / Defective), no credit yet
+ * sitting   — never used on a job (not Used / Claimed / PAID), not returned, no credit
+ */
+export type PartInvoiceState = "credited" | "returned" | "sitting";
+
+export const PART_INVOICE_STATE_LABEL: Record<PartInvoiceState, string> = {
+  sitting: "Sitting — not used",
+  returned: "Returned — no credit yet",
+  credited: "Credited back",
+};
+
+export interface PartInvoiceRow {
+  part: StatementPartRef;
+  state: PartInvoiceState;
+  /** Days since it was invoiced (or ordered, when the invoice date is blank); null with neither. */
+  days: number | null;
+  /** Part price × qty. */
+  value: number;
+  /** Its invoice is still open on the statement being viewed. */
+  invoiceOpen: boolean;
+  /** The credit for it on the statement being viewed (its Credit # as the document, or its RA #), if any. */
+  statementCredit: StatementLine | null;
+}
+
+const daysBetweenIso = (from: string, to: string) => Math.floor((Date.parse(`${to.slice(0, 10)}T00:00:00Z`) - Date.parse(`${from.slice(0, 10)}T00:00:00Z`)) / 86_400_000);
+
+/** Credited back, by the part itself: the API's credit stamp, a Credit #, or a credit amount. */
+export const isPartCredited = (p: StatementPartRef) => !!p.creditedAt || !!p.creditNo.trim() || (p.creditAmount ?? 0) > 0;
+
+/**
+ * Every Marcone part line with an invoice # that is sitting unused, was
+ * returned, or has been credited back — by the part alone (its status and
+ * its credit), not by the statement's PO #s. A used / claimed part with no
+ * credit isn't listed. Not credited first, oldest first.
+ */
+export function partInvoiceRows(
+  parts: StatementPartRef[],
+  lines: StatementLine[],
+  today: string,
+  isUsed: (status: string) => boolean,
+  isReturned: (status: string) => boolean,
+): PartInvoiceRow[] {
+  const openDocs = new Set(lines.filter((l) => l.section === "invoice").map((l) => l.documentNo.trim()));
+  const creditByDoc = new Map<string, StatementLine>();
+  const creditByRa = new Map<string, StatementLine>();
+  for (const l of lines) {
+    if (l.section !== "credit") continue;
+    creditByDoc.set(l.documentNo.trim(), l);
+    const ra = statementLineType(l) === "return" ? statementRaNo(l.description) : null;
+    if (ra && !creditByRa.has(ra)) creditByRa.set(ra, l);
+  }
+  const rank: Record<PartInvoiceState, number> = { sitting: 0, returned: 1, credited: 2 };
+  const out: PartInvoiceRow[] = [];
+  for (const p of parts) {
+    const inv = statementInvoiceKey(p.invoiceNo);
+    if (!inv) continue;
+    const ra = p.raNo.trim();
+    const statementCredit = creditByDoc.get(statementInvoiceKey(p.creditNo)) ?? (/^\d{7}$/.test(ra) ? creditByRa.get(ra) ?? null : null);
+    const credited = isPartCredited(p) || !!statementCredit;
+    const state: PartInvoiceState | null = credited ? "credited" : isReturned(p.status) ? "returned" : isUsed(p.status) ? null : "sitting";
+    if (!state) continue;
+    const since = p.invoiceDate || p.poDate || "";
+    out.push({
+      part: p,
+      state,
+      days: since ? daysBetweenIso(since, today) : null,
+      value: round2((p.price ?? 0) * (p.qty ?? 1)),
+      invoiceOpen: openDocs.has(inv),
+      statementCredit,
+    });
+  }
+  return out.sort((a, b) => rank[a.state] - rank[b.state] || (b.days ?? -1) - (a.days ?? -1) || a.part.partNo.localeCompare(b.part.partNo));
 }
 
 /** "2026-11-01" → "November 2026". */

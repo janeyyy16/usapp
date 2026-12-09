@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cleanStatementPo, matchStatementLines, parseMarconeStatement, statementChecks, statementLineType, statementMoney, statementPo, statementRaNo, statementTotals } from "./distributorStatement";
+import { cleanStatementPo, closedSincePrevious, lineUpCredits, matchStatementLines, parseMarconeStatement, partInvoiceRows, statementChecks, statementLineKey, statementLineType, statementMoney, statementPo, statementRaNo, statementTotals, type StatementLine, type StatementLineMatch, type StatementPartRef } from "./distributorStatement";
 
 // Rows as the page builds them from the PDF: one array of text cells per printed line.
 const rows = (s: string) =>
@@ -161,5 +161,112 @@ describe("statementPo", () => {
     expect(statementRaNo("7220516")).toBe("7220516");
     expect(statementRaNo("REA#7197253")).toBe("7197253");
     expect(statementRaNo("1008652324-12-SL")).toBeNull();
+  });
+});
+
+// ── Credits lined up with invoices / closed / sitting parts ──
+const sl = (section: "credit" | "invoice", lineNo: number, documentNo: string, description: string, amount: number, docDate = "2026-11-01"): StatementLine => ({
+  section, lineNo, docDate, documentNo, description, dueDate: docDate, amount, openAmount: amount, balanceDue: 0,
+});
+const pref = (over: Partial<StatementPartRef>): StatementPartRef => ({ id: "p", ticketId: null, partNo: "W1", status: "Part Ready", invoiceNo: "", creditNo: "", raNo: "", ...over });
+
+describe("lineUpCredits", () => {
+  it("lines up a credit with the invoice on the same PO, and says what is still owed", () => {
+    const ls = [sl("invoice", 1, "79000001", "1009000001-10-CB", 100), sl("credit", 1, "78000001", "1009000001-10-CB", -40)];
+    const lu = lineUpCredits(ls, new Map()).invoices.get("invoice:1")!;
+    expect(lu.credits.map((c) => [c.credit.documentNo, c.amount, c.via])).toEqual([["78000001", 40, "po"]]);
+    expect([lu.credited, lu.remaining, lu.state]).toEqual([40, 60, "partly"]);
+  });
+
+  it("never uses a credit twice: two invoices on one PO share one credit, oldest invoice first", () => {
+    const ls = [
+      sl("invoice", 1, "79000001", "1009000001-10-CB", 30, "2026-11-02"),
+      sl("invoice", 2, "79000002", "1009000001-10-CB", 50, "2026-11-01"),
+      sl("credit", 1, "78000001", "1009000001-10-CB", -60),
+    ];
+    const r = lineUpCredits(ls, new Map());
+    expect(r.invoices.get("invoice:2")).toMatchObject({ credited: 50, remaining: 0, state: "credited" });
+    expect(r.invoices.get("invoice:1")).toMatchObject({ credited: 10, remaining: 20, state: "partly" });
+    expect(r.creditLeft.get("credit:1")).toBe(0);
+  });
+
+  it("an invoice with no credit is Not credited; a credit with no invoice is left over", () => {
+    const ls = [sl("invoice", 1, "79000001", "1009000001-10-CB", 25), sl("credit", 1, "78000009", "1009999999-10-SL", -15)];
+    const r = lineUpCredits(ls, new Map());
+    expect(r.invoices.get("invoice:1")).toMatchObject({ credited: 0, remaining: 25, state: "none" });
+    expect(r.creditLeft.get("credit:1")).toBe(15);
+  });
+
+  it("uses the AHS part first: its Credit #, then the RA # a returned-part credit is for", () => {
+    const inv = sl("invoice", 1, "79000001", "1009000001-10-CB", 80);
+    const byPart = sl("credit", 1, "78000005", "1008888888-10-SL", -30);
+    const byRa = sl("credit", 2, "78000006", "7300001", -50);
+    const part = pref({ invoiceNo: "79000001-1", creditNo: "78000005", raNo: "7300001" });
+    const matches = new Map<string, StatementLineMatch>([[statementLineKey(inv), { tickets: [], parts: [part], partVia: "invoice", branch: "" }]]);
+    const lu = lineUpCredits([inv, byPart, byRa], matches).invoices.get("invoice:1")!;
+    expect(lu.credits.map((c) => c.via)).toEqual(["part", "ra"]);
+    expect(lu.state).toBe("credited");
+  });
+
+  it("does not line up shipping charges (REA#)", () => {
+    const ls = [sl("invoice", 1, "79000001", "REA#7300001", 12.49), sl("credit", 1, "78000006", "7300001", -50)];
+    expect(lineUpCredits(ls, new Map()).invoices.size).toBe(0);
+  });
+});
+
+describe("closedSincePrevious", () => {
+  it("an invoice gone from this month's statement is closed — credited when its lined-up credit is gone too, else paid", () => {
+    const prev = [
+      sl("invoice", 1, "79000001", "1009000001-10-CB", 40),
+      sl("invoice", 2, "79000002", "1009000002-10-CB", 70),
+      sl("invoice", 3, "79000003", "1009000003-10-CB", 15),
+      sl("credit", 1, "78000001", "1009000001-10-CB", -40),
+    ];
+    const now = [sl("invoice", 1, "79000003", "1009000003-10-CB", 15)];
+    expect(closedSincePrevious(prev, now).map((c) => [c.invoice.documentNo, c.how])).toEqual([["79000001", "credited"], ["79000002", "paid"]]);
+  });
+});
+
+describe("partInvoiceRows", () => {
+  const isUsed = (st: string) => ["used", "claimed", "paid"].includes(st.trim().toLowerCase());
+  const isReturned = (st: string) => /^ra\s*-/i.test(st.trim()) || st.trim().toLowerCase() === "defective";
+  it("each part's own invoice: sitting, returned or credited back; used and not credited isn't listed", () => {
+    const parts = [
+      pref({ id: "a", partNo: "A", status: "Not Used & Stocked", invoiceNo: "79000001-1", invoiceDate: "2026-10-01", price: 20, qty: 2 }),
+      pref({ id: "b", partNo: "B", status: "RA - PNN", invoiceNo: "79000002-1", invoiceDate: "2026-11-01", raNo: "7300009" }),
+      pref({ id: "c", partNo: "C", status: "Used", invoiceNo: "79000003-1" }),
+      pref({ id: "d", partNo: "D", status: "Part Ready", invoiceNo: "79000004-1", invoiceDate: "2026-09-01", creditedAt: "2026-11-20T00:00:00Z", creditSource: "Marcone" }),
+      pref({ id: "e", partNo: "E", status: "Claimed", invoiceNo: "79000005-1", creditNo: "78000099" }),
+      pref({ id: "f", partNo: "F", status: "Part Ready", invoiceNo: "" }),
+      pref({ id: "g", partNo: "G", status: "Defective", invoiceNo: "79000007-1", creditAmount: 12.5 }),
+    ];
+    const lines = [sl("invoice", 1, "79000001", "1009000001-10-CB", 40)];
+    const out = partInvoiceRows(parts, lines, "2026-12-01", isUsed, isReturned);
+    expect(out.every((r) => r.statementCredit === null)).toBe(true);
+    expect(out.map((r) => [r.part.partNo, r.state, r.days, r.value, r.invoiceOpen])).toEqual([
+      ["A", "sitting", 61, 40, true],
+      ["B", "returned", 30, 0, false],
+      ["D", "credited", 91, 0, false],
+      ["E", "credited", null, 0, false],
+      ["G", "credited", null, 0, false],
+    ]);
+  });
+});
+
+describe("partInvoiceRows — credited on the Marcone statement", () => {
+  const isUsed = (st: string) => ["used", "claimed", "paid"].includes(st.trim().toLowerCase());
+  const isReturned = (st: string) => /^ra\s*-/i.test(st.trim());
+  it("a returned-part credit for its RA #, or a credit document = its Credit #, counts as credited back", () => {
+    const parts = [
+      pref({ id: "r", partNo: "R", status: "RA - PNN", invoiceNo: "79000001-1", raNo: "7300001" }),
+      pref({ id: "s", partNo: "S", status: "Part Ready", invoiceNo: "79000002-1", raNo: "7399999" }),
+      pref({ id: "c", partNo: "C", status: "Claimed", invoiceNo: "79000003-1", creditNo: "78000005-1" }),
+    ];
+    const lines = [sl("credit", 1, "78000006", "7300001", -50), sl("credit", 2, "78000005", "1009000003-10-CB", -20)];
+    const out = partInvoiceRows(parts, lines, "2026-12-01", isUsed, isReturned);
+    const by = Object.fromEntries(out.map((r) => [r.part.partNo, r]));
+    expect([by.R.state, by.R.statementCredit?.documentNo]).toEqual(["credited", "78000006"]);
+    expect([by.S.state, by.S.statementCredit]).toEqual(["sitting", null]);
+    expect([by.C.state, by.C.statementCredit?.documentNo]).toEqual(["credited", "78000005"]);
   });
 });

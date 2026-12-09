@@ -145,7 +145,7 @@ export async function getMarconePartRefs(): Promise<StatementPartRef[]> {
   for (let from = 0; ; from += PAGE) {
     const { data, error } = await supabase
       .from("parts")
-      .select("id, ticket_id, part_no, status, invoice_no, credit_no, ra_no")
+      .select("id, ticket_id, part_no, part_desc, status, invoice_no, invoice_date, po_date, credit_no, ra_no, credited_at, credit_source, credit_amount, part_price, quantity")
       .ilike("part_dist", "marcone%")
       .order("id", { ascending: true })
       .range(from, from + PAGE - 1);
@@ -159,6 +159,14 @@ export async function getMarconePartRefs(): Promise<StatementPartRef[]> {
         invoiceNo: r.invoice_no ?? "",
         creditNo: r.credit_no ?? "",
         raNo: r.ra_no ?? "",
+        invoiceDate: r.invoice_date ?? "",
+        poDate: r.po_date ?? "",
+        creditedAt: r.credited_at ?? "",
+        creditSource: r.credit_source ?? "",
+        creditAmount: r.credit_amount == null ? null : Number(r.credit_amount),
+        description: r.part_desc ?? "",
+        price: Number(r.part_price) || 0,
+        qty: Number(r.quantity) || 1,
       });
     }
     if (!data || data.length < PAGE) break;

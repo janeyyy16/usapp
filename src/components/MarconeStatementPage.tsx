@@ -9,7 +9,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { AlertTriangle, CheckCircle2, ChevronLeft, Download, Loader2, RefreshCw, Trash2, Upload, X, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronLeft, Download, Loader2, PackageX, RefreshCw, Search, Trash2, Upload, X, XCircle } from "lucide-react";
 import { toast } from "sonner";
 import type { ModuleDef, SubModuleDef } from "@/lib/modules";
 import { useSmartBack } from "@/hooks/useSmartBack";
@@ -17,10 +17,15 @@ import { useAuth } from "@/lib/auth";
 import { BrandedLoader } from "@/components/BrandedLoader";
 import { withIncludedRoles } from "@/lib/roleLabels";
 import { uniqueBranches } from "@/lib/branchName";
+import { distributorInvoiceRef, isReturnedPart, isUsedPart, matchInvoiceLine } from "@/lib/distributorPartClaims";
+import { forgetDistributorInvoices, lookupDistributorInvoice, type DistributorInvoice } from "@/lib/distributorInvoiceCheck";
 import {
+  PART_INVOICE_STATE_LABEL,
+  isPartCredited,
   STATEMENT_LINE_TYPE_LABEL,
   STATEMENT_ROLES,
   matchStatementLines,
+  partInvoiceRows,
   parseMarconeStatement,
   round2,
   statementChecks,
@@ -33,6 +38,8 @@ import {
   statementTicketCandidates,
   statementTotals,
   type ParsedStatement,
+  type PartInvoiceRow,
+  type PartInvoiceState,
   type StatementLine,
   type StatementLineMatch,
   type StatementLineType,
@@ -58,7 +65,24 @@ const mdy = (iso: string) => (iso ? `${iso.slice(5, 7)}/${iso.slice(8, 10)}/${is
 const plural = (n: number, w: string) => `${n.toLocaleString()} ${w}${n === 1 ? "" : "s"}`;
 const ROW_CAP = 400;
 
-type Tab = StatementSection | "branch";
+type Tab = StatementSection | "parts" | "branch";
+/** Part invoices tab: one state, or "open" = sitting + returned (not credited yet). */
+type PartFilter = "" | "open" | PartInvoiceState;
+/** Which parts: invoiced in the statement's month (default), with an invoice / credit on this statement, or every month. */
+type PartScope = "month" | "statement" | "all";
+
+const PART_STATE_TONE: Record<PartInvoiceState, string> = {
+  sitting: "border-amber-400/40 bg-amber-500/15 text-amber-200",
+  returned: "border-violet-400/40 bg-violet-500/15 text-violet-200",
+  credited: "border-emerald-400/40 bg-emerald-500/15 text-emerald-200",
+};
+const todayIso = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
+/** Live Marcone answer for one invoice (null = not asked yet). */
+type ApiCheck = { loading: true } | { loading: false; invoice: DistributorInvoice };
+const API_CONCURRENCY = 4; // same as Marcone & Encompass Parts
 type AhsFilter = "" | "no-ticket" | "no-part";
 type SortKey = "docDate" | "documentNo" | "description" | "ticket" | "branch" | "dueDate" | "amount" | "balanceDue";
 
@@ -89,6 +113,9 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
   const [balanceOnly, setBalanceOnly] = useState(false);
   const [ahsFilter, setAhsFilter] = useState<AhsFilter>("");
   const [typeFilter, setTypeFilter] = useState<StatementLineType | "">("");
+  const [partFilter, setPartFilter] = useState<PartFilter>("open");
+  const [partScope, setPartScope] = useState<PartScope>("month");
+  const [apiChecks, setApiChecks] = useState<Record<string, ApiCheck>>({});
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 } | null>(null);
   const [showAll, setShowAll] = useState(false);
 
@@ -149,7 +176,7 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
           const docs = new Set(ls.map((l) => l.documentNo));
           const ras = new Set(ls.map((l) => statementRaNo(l.description)).filter(Boolean) as string[]);
           const ticketIds = ps
-            .filter((p) => docs.has(statementInvoiceKey(p.invoiceNo)) || docs.has(statementInvoiceKey(p.creditNo)) || ras.has(p.raNo.trim()))
+            .filter((p) => docs.has(statementInvoiceKey(p.invoiceNo)) || docs.has(statementInvoiceKey(p.creditNo)) || ras.has(p.raNo.trim()) || !!statementInvoiceKey(p.invoiceNo))
             .map((p) => p.ticketId)
             .filter(Boolean) as string[];
           const t = await getStatementTickets(statementTicketCandidates(ls), ticketIds);
@@ -175,6 +202,55 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
   );
   const ahsReady = !!(parts && tickets);
   const totals = useMemo(() => statementTotals(lines), [lines]);
+
+  // Marcone parts with an invoice # that are sitting unused, were returned, or have been credited back (by the part itself).
+  const allPartRows = useMemo(
+    () => (parts && tickets ? partInvoiceRows(parts, lines, todayIso(), isUsedPart, isReturnedPart) : []),
+    [parts, tickets, lines],
+  );
+  // Scoped to the statement: by default only parts invoiced in its month (ordered that month when there's no invoice date).
+  const statementYm = selected?.statementMonth.slice(0, 7) ?? "";
+  const monthName = selected ? statementMonthLabel(selected.statementMonth).split(" ")[0] : "";
+  const partRows = useMemo(
+    () =>
+      allPartRows.filter((r) =>
+        partScope === "all" ? true : partScope === "statement" ? r.invoiceOpen || !!r.statementCredit : (r.part.invoiceDate || r.part.poDate || "").slice(0, 7) === statementYm,
+      ),
+    [allPartRows, partScope, statementYm],
+  );
+  const partTotals = useMemo(() => {
+    const t: Record<PartInvoiceState, { count: number; value: number }> = { sitting: { count: 0, value: 0 }, returned: { count: 0, value: 0 }, credited: { count: 0, value: 0 } };
+    for (const r of partRows) {
+      t[r.state].count++;
+      t[r.state].value = round2(t[r.state].value + r.value);
+    }
+    return t;
+  }, [partRows]);
+  const notCreditedParts = partTotals.sitting.count + partTotals.returned.count;
+  const notCreditedValue = round2(partTotals.sitting.value + partTotals.returned.value);
+
+  // "Check on Marcone": the invoice looked up live on Marcone's API (read-only), a few at a time.
+  const apiInFlight = useRef(new Set<string>());
+  const runApiChecks = async (refs: string[], again = false) => {
+    if (again) {
+      forgetDistributorInvoices(refs.map((r) => `Marcone|${r}`));
+      setApiChecks((prev) => Object.fromEntries(Object.entries(prev).filter(([k]) => !refs.includes(k))));
+    }
+    const todo = [...new Set(refs)].filter((r) => r && !apiInFlight.current.has(r) && (again || !apiChecks[r]));
+    if (!todo.length) return;
+    todo.forEach((r) => apiInFlight.current.add(r));
+    setApiChecks((prev) => ({ ...prev, ...Object.fromEntries(todo.map((r) => [r, { loading: true } as ApiCheck])) }));
+    let next = 0;
+    const worker = async () => {
+      while (next < todo.length) {
+        const ref = todo[next++];
+        const invoice = await lookupDistributorInvoice("Marcone", ref);
+        apiInFlight.current.delete(ref);
+        setApiChecks((prev) => ({ ...prev, [ref]: { loading: false, invoice } }));
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(API_CONCURRENCY, todo.length) }, worker));
+  };
   const notInAhs = useMemo(() => (ahsReady ? lines.filter((l) => !matches.get(statementLineKey(l))?.tickets.length) : []), [ahsReady, lines, matches]);
   const notInAhsTotals = useMemo(() => statementTotals(notInAhs), [notInAhs]);
   // Credits for returned parts: the Description is the RA # (Marcone's Return Authorization).
@@ -342,6 +418,26 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
       XLSX.utils.aoa_to_sheet([["Branch", "Invoices", "Open", "Balance Due", "Shipping charges (REA#)", "Credits", "Credit Amt."], ...byBranch.map((b) => [b.branch, b.invoices, round2(b.invoiceAmt), round2(b.balanceDue), round2(b.shipping), b.credits, round2(b.creditAmt)])]),
       "By Branch",
     );
+    if (partRows.length) {
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.aoa_to_sheet([
+          ["State", "Ticket", "Branch", "Part #", "Description", "Part status", "Invoice #", "Invoiced", "Days", "Value", "RA #", "Credit #", "Credited", "Credit amount", "Credit from", "Invoice open on statement", "Marcone API (live check)"],
+          ...partRows.map((r) => {
+            const t = r.part.ticketId ? tickets?.byId.get(r.part.ticketId) : undefined;
+            return [
+              PART_INVOICE_STATE_LABEL[r.state], t?.ticketNo ?? "", t?.location ?? "", r.part.partNo, r.part.description ?? "", r.part.status, r.part.invoiceNo,
+              mdy(r.part.invoiceDate || r.part.poDate || ""), r.days ?? "", r.value, r.part.raNo, r.part.creditNo, r.part.creditedAt ? mdy(r.part.creditedAt.slice(0, 10)) : "",
+              r.part.creditAmount ?? "",
+              [r.part.creditedAt ? (r.part.creditSource ? `${r.part.creditSource} API` : "API") : isPartCredited(r.part) ? "entered on the part" : "", r.statementCredit ? `statement credit ${r.statementCredit.documentNo}` : ""].filter(Boolean).join(" + "),
+              r.invoiceOpen ? "Open" : "",
+              apiVerdict(r, apiChecks).text,
+            ];
+          }),
+        ]),
+        partScope === "month" ? `Part invoices ${monthName}`.slice(0, 31) : partScope === "statement" ? "Part invoices on statement" : "Part invoices all months",
+      );
+    }
     XLSX.writeFile(wb, `marcone_statement_${selected.accountNo}_${selected.statementMonth.slice(0, 7)}.xlsx`);
   };
 
@@ -420,6 +516,16 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
                 </span>
               )}
               <div className="ml-auto flex items-center gap-2">
+                {ahsReady && notCreditedParts > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => { setTab("parts"); setPartFilter("open"); }}
+                    title="Marcone parts we were invoiced for that are sitting unused or were sent back, with no credit yet"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-amber-400/50 bg-amber-500/15 px-2.5 py-1 font-semibold text-amber-200 hover:bg-amber-500/25"
+                  >
+                    <PackageX className="h-3.5 w-3.5" /> Not credited yet{partScope === "month" ? ` (${monthName})` : partScope === "statement" ? " (on this statement)" : ""}: {plural(notCreditedParts, "part")} · {money(notCreditedValue)}
+                  </button>
+                )}
                 <button type="button" onClick={() => void exportXlsx()} disabled={!selected || linesFor !== selectedId} title="Download as Excel (Summary, Open Credits & Payments, Open Invoices, By Branch)" className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-slate-800/70 px-2.5 py-1 text-slate-200 hover:bg-slate-700 disabled:opacity-40">
                   <Download className="h-3.5 w-3.5" /> Excel
                 </button>
@@ -489,6 +595,7 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
                       {([
                         ["invoice", `Open Invoices (${totals.invoiceCount.toLocaleString()})`],
                         ["credit", `Open Credits & Payments (${totals.creditCount.toLocaleString()})`],
+                        ["parts", `Part invoices${ahsReady ? ` (${partRows.length.toLocaleString()})` : ""}`],
                         ["branch", "By Branch"],
                       ] as const).map(([k, label]) => (
                         <button key={k} type="button" onClick={() => { setTab(k); setShowAll(false); setTypeFilter(""); if (k !== "invoice") setBalanceOnly(false); }} className={`px-3 py-1.5 font-semibold ${tab === k ? "bg-blue-600 text-white" : "text-slate-300 hover:bg-white/5"}`}>
@@ -496,7 +603,7 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
                         </button>
                       ))}
                     </div>
-                    {tab !== "branch" && (
+                    {(tab === "invoice" || tab === "credit") && (
                       <div className="flex flex-wrap items-center gap-2 text-xs">
                         <select value={branch} onChange={(e) => setBranch(e.target.value)} aria-label="Branch" className="rounded-md border border-white/15 bg-slate-950 px-2 py-1 text-white focus:outline-none focus:border-blue-500">
                           <option value="">All branches</option>
@@ -525,6 +632,22 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
 
                   {linesLoading && linesFor !== selectedId ? (
                     <div className="py-10"><BrandedLoader label="Loading statement lines…" /></div>
+                  ) : tab === "parts" ? (
+                    <PartInvoicesTab
+                      rows={partRows}
+                      totals={partTotals}
+                      ready={ahsReady}
+                      tickets={tickets}
+                      filter={partFilter}
+                      setFilter={setPartFilter}
+                      statementLabel={selected ? statementMonthLabel(selected.statementMonth) : ""}
+                      scope={partScope}
+                      setScope={setPartScope}
+                      monthName={monthName}
+                      allCount={allPartRows.length}
+                      apiChecks={apiChecks}
+                      onCheck={(refs, again) => void runApiChecks(refs, again)}
+                    />
                   ) : tab === "branch" ? (
                     <div className="overflow-x-auto">
                       <table className="w-full text-xs">
@@ -718,6 +841,243 @@ function PartsCell({ match, ready, section }: { match: StatementLineMatch | unde
       <CheckCircle2 className="h-3 w-3" />
       {ps.length === 1 ? ps[0].partNo : `${ps.length} parts`}
     </span>
+  );
+}
+
+/** The part's invoice on Marcone's API right now: credited (its line shows units returned — Marcone counts a return there only once it's credited) or not. */
+function apiVerdict(r: PartInvoiceRow, checks: Record<string, ApiCheck>): { kind: "none" | "loading" | "error" | "credited" | "not-credited" | "missing"; text: string; detail: string } {
+  const ref = distributorInvoiceRef("Marcone", r.part.invoiceNo);
+  if (!ref) return { kind: "none", text: "", detail: "This invoice # isn't in Marcone's format, so it can't be looked up" };
+  const c = checks[ref];
+  if (!c) return { kind: "none", text: "", detail: "Not checked yet" };
+  if (c.loading) return { kind: "loading", text: "Checking…", detail: "" };
+  const inv = c.invoice;
+  if (inv.transient) return { kind: "error", text: "Couldn't check", detail: inv.error || "" };
+  if (!inv.found) return { kind: "missing", text: "Invoice not found", detail: inv.error || "" };
+  const line = matchInvoiceLine(inv.lines, r.part.partNo);
+  if (!line) return { kind: "missing", text: "Part not on invoice", detail: `Marcone invoice ${inv.invoiceNumber || ref} has: ${inv.lines.map((l) => l.partNumbers[0]).filter(Boolean).join(", ") || "no lines"}` };
+  const status = line.status || inv.status;
+  if (line.returned > 0) {
+    return {
+      kind: "credited",
+      text: `Credited · ${line.returned} returned`,
+      detail: `${status}${r.state === "credited" ? "" : " — not in AHS yet; the hourly Marcone check will stamp the credit on the part"}`,
+    };
+  }
+  return { kind: "not-credited", text: "Not credited", detail: `${line.qty} × ${line.unitPrice == null ? "?" : money(line.unitPrice)} · ${status} · 0 returned` };
+}
+
+const API_TONE: Record<ReturnType<typeof apiVerdict>["kind"], string> = {
+  none: "text-slate-500",
+  loading: "text-slate-400",
+  error: "text-orange-300",
+  missing: "text-amber-300",
+  credited: "text-emerald-300",
+  "not-credited": "text-rose-300",
+};
+
+/**
+ * Part invoices: every Marcone part line with an invoice # that is sitting
+ * unused, was returned, or has been credited back — by the part alone.
+ * "Check on Marcone" asks Marcone's API (read-only) whether each invoice's
+ * part has been credited, ahead of the hourly check.
+ */
+function PartInvoicesTab({
+  rows,
+  totals,
+  ready,
+  tickets,
+  filter,
+  setFilter,
+  statementLabel,
+  scope,
+  setScope,
+  monthName,
+  allCount,
+  apiChecks,
+  onCheck,
+}: {
+  scope: PartScope;
+  setScope: (s: PartScope) => void;
+  monthName: string;
+  allCount: number;
+  rows: PartInvoiceRow[];
+  totals: Record<PartInvoiceState, { count: number; value: number }>;
+  ready: boolean;
+  tickets: { byId: Map<string, StatementTicketRef> } | null;
+  filter: PartFilter;
+  setFilter: (f: PartFilter) => void;
+  statementLabel: string;
+  apiChecks: Record<string, ApiCheck>;
+  onCheck: (refs: string[], again?: boolean) => void;
+}) {
+  const [branch, setBranch] = useState("");
+  const [search, setSearch] = useState("");
+  const [sortBy, setSortBy] = useState<"days" | "value">("days");
+  if (!ready) return <div className="py-10"><BrandedLoader label="Reading AHS parts…" /></div>;
+  const ticketOf = (r: PartInvoiceRow) => (r.part.ticketId ? tickets?.byId.get(r.part.ticketId) ?? null : null);
+  const branchName = (r: PartInvoiceRow) => {
+    const loc = ticketOf(r)?.location ?? "";
+    return loc ? uniqueBranches([loc])[0] ?? loc : NO_BRANCH;
+  };
+  const branches = [...new Set(rows.map(branchName))].sort((a, b) => (a === NO_BRANCH ? 1 : b === NO_BRANCH ? -1 : a.localeCompare(b)));
+  const q = search.trim().toLowerCase();
+  const rank: Record<PartInvoiceState, number> = { sitting: 0, returned: 1, credited: 2 };
+  const shown = rows
+    .filter((r) => (filter === "" ? true : filter === "open" ? r.state !== "credited" : r.state === filter))
+    .filter((r) => !branch || branchName(r) === branch)
+    .filter((r) => !q || [r.part.partNo, r.part.invoiceNo, r.part.raNo, r.part.creditNo, r.part.description ?? "", r.part.status, ticketOf(r)?.ticketNo ?? ""].some((v) => v.toLowerCase().includes(q)))
+    .sort((a, b) => rank[a.state] - rank[b.state] || (sortBy === "value" ? b.value - a.value : (b.days ?? -1) - (a.days ?? -1)) || a.part.partNo.localeCompare(b.part.partNo));
+  const shownValue = round2(shown.reduce((s, r) => s + r.value, 0));
+  // Only parts not credited yet are asked about — a credit on the part or on the statement already answers it.
+  const refs = [...new Set(shown.filter((r) => r.state !== "credited").map((r) => distributorInvoiceRef("Marcone", r.part.invoiceNo)).filter(Boolean))];
+  const verdicts = shown.map((r) => apiVerdict(r, apiChecks));
+  const checking = verdicts.filter((v) => v.kind === "loading").length;
+  const apiCreditedNotInAhs = shown.filter((r, i) => verdicts[i].kind === "credited" && r.state !== "credited").length;
+  const chip = (key: PartFilter, label: string, tone: string, title: string) => (
+    <button key={key || "all"} type="button" onClick={() => setFilter(key)} title={title} className={`rounded-full border px-2 py-0.5 ${tone} ${filter === key ? "ring-2 ring-white/60" : "opacity-85 hover:opacity-100"}`}>
+      {label}
+    </button>
+  );
+  return (
+    <div>
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-white/10 px-3 py-2 text-[11px]">
+        {chip("open", `Not credited yet ${(totals.sitting.count + totals.returned.count).toLocaleString()} · ${money(totals.sitting.value + totals.returned.value)}`, "border-rose-400/40 bg-rose-500/15 text-rose-200", "Sitting unused or returned, with no credit yet")}
+        {(["sitting", "returned", "credited"] as const).map((st) =>
+          chip(st, `${PART_INVOICE_STATE_LABEL[st]} ${totals[st].count.toLocaleString()} · ${money(totals[st].value)}`, PART_STATE_TONE[st], st === "credited" ? "Credited: on the part (stamped by the hourly Marcone API check, or a Credit # entered on it) or on the Marcone statement — not asked about on Marcone" : st === "returned" ? "Sent back (RA - … / Defective), no credit yet" : "Never used on a job (not Used / Claimed / PAID), not returned, no credit"),
+        )}
+        {chip("", "All", filter === "" ? "border-blue-400 bg-blue-600 text-white" : "border-white/15 text-slate-300 hover:bg-white/5", "Every part listed here")}
+        <select
+          value={scope}
+          onChange={(e) => setScope(e.target.value as PartScope)}
+          aria-label="Which parts"
+          title="Which parts to list"
+          className="ml-2 rounded-md border border-white/15 bg-slate-950 px-2 py-0.5 text-white focus:outline-none focus:border-blue-500"
+        >
+          <option value="month">Invoiced in {monthName}</option>
+          <option value="statement">On the {statementLabel} statement</option>
+          <option value="all">All months ({allCount.toLocaleString()})</option>
+        </select>
+        <select value={branch} onChange={(e) => setBranch(e.target.value)} aria-label="Branch" className="rounded-md border border-white/15 bg-slate-950 px-2 py-0.5 text-white focus:outline-none focus:border-blue-500">
+          <option value="">All branches</option>
+          {branches.map((b) => <option key={b} value={b}>{b}</option>)}
+        </select>
+        <select value={sortBy} onChange={(e) => setSortBy(e.target.value as "days" | "value")} aria-label="Sort" className="rounded-md border border-white/15 bg-slate-950 px-2 py-0.5 text-white focus:outline-none focus:border-blue-500">
+          <option value="days">Oldest first</option>
+          <option value="value">Highest value first</option>
+        </select>
+        <input type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="part #, invoice #, ticket, RA #…" className="w-48 rounded-md border border-white/15 bg-slate-950 px-2 py-0.5 text-white focus:outline-none focus:border-blue-500" />
+        <span className="ml-auto flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onCheck(refs)}
+            disabled={!refs.length || checking > 0}
+            title="Look the not-credited parts' invoices up on Marcone's API now (read-only) — a part line with units returned has been credited. Parts already credited (on the part or on the statement) aren't asked about."
+            className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-slate-800/70 px-2 py-0.5 text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+          >
+            {checking ? <Loader2 className="h-3 w-3 animate-spin" /> : <Search className="h-3 w-3" />} {checking ? `Checking ${checking}…` : `Check not credited on Marcone (${refs.length.toLocaleString()} invoice${refs.length === 1 ? "" : "s"})`}
+          </button>
+          {refs.some((r) => apiChecks[r] && !("loading" in apiChecks[r] && apiChecks[r].loading)) && !checking && (
+            <button type="button" onClick={() => onCheck(refs, true)} className="rounded-md px-1.5 py-0.5 text-slate-400 hover:bg-white/5 hover:text-white" title="Ask Marcone again for these invoices">Check again</button>
+          )}
+        </span>
+      </div>
+      <p className="border-b border-white/10 px-3 py-1.5 text-[11px] text-slate-400">
+        {scope === "month" ? <>Parts invoiced in {monthName} (ordered that month when there&apos;s no invoice date). </> : scope === "statement" ? <>Parts whose invoice is open on the {statementLabel} statement, or whose credit is on it. </> : null}
+        By the part&apos;s own invoice: <span className="text-emerald-300">Credited back</span> = the credit is on the part (stamped by the hourly Marcone API check, or a Credit # entered on it) or on the Marcone statement (its Credit #, or a returned-part credit for its RA #) — no need to ask Marcone; <span className="text-violet-300">Returned</span> = RA - … / Defective, no credit yet; <span className="text-amber-300">Sitting</span> = never used on a job, no credit. Used / claimed parts with no credit aren&apos;t listed.
+        {apiCreditedNotInAhs > 0 && <span className="ml-1 font-semibold text-emerald-300">{plural(apiCreditedNotInAhs, "part")} already credited on Marcone — the hourly check will stamp {apiCreditedNotInAhs === 1 ? "it" : "them"}.</span>}
+      </p>
+      <div className="overflow-x-auto">
+        <table className="w-full text-xs">
+          <thead>
+            <tr className="border-b border-white/10 bg-white/5 text-slate-400">
+              <th className="px-2 py-2 text-left font-semibold">State</th>
+              <th className="px-2 py-2 text-left font-semibold">Ticket</th>
+              <th className="px-2 py-2 text-left font-semibold">Branch</th>
+              <th className="px-2 py-2 text-left font-semibold">Part #</th>
+              <th className="px-2 py-2 text-left font-semibold">Description</th>
+              <th className="px-2 py-2 text-left font-semibold">Part status</th>
+              <th className="px-2 py-2 text-left font-semibold">Invoice #</th>
+              <th className="px-2 py-2 text-left font-semibold">Invoiced</th>
+              <th className="px-2 py-2 text-right font-semibold">Days</th>
+              <th className="px-2 py-2 text-right font-semibold">Value</th>
+              <th className="px-2 py-2 text-left font-semibold">RA #</th>
+              <th className="px-2 py-2 text-left font-semibold">Credit</th>
+              <th className="px-2 py-2 text-left font-semibold" title={`Is the invoice still open on the ${statementLabel} statement?`}>On statement</th>
+              <th className="px-2 py-2 text-left font-semibold">Marcone API</th>
+            </tr>
+          </thead>
+          <tbody>
+            {shown.length === 0 ? (
+              <tr><td colSpan={14} className="px-4 py-10 text-center text-slate-400">No parts match these filters.</td></tr>
+            ) : (
+              shown.map((r, i) => {
+                const t = ticketOf(r);
+                const v = verdicts[i];
+                const ref = distributorInvoiceRef("Marcone", r.part.invoiceNo);
+                return (
+                  <tr key={r.part.id} className={`border-b border-white/5 hover:bg-white/5 ${i % 2 ? "bg-white/[0.02]" : ""}`}>
+                    <td className="px-2 py-1"><span className={`whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[10px] ${PART_STATE_TONE[r.state]}`}>{PART_INVOICE_STATE_LABEL[r.state]}</span></td>
+                    <td className="px-2 py-1">{t ? <Link to="/ticket/$ticketNo" params={{ ticketNo: t.ticketNo }} className="font-mono text-blue-400 hover:underline" title={t.status}>{t.ticketNo}</Link> : <span className="text-slate-600">—</span>}</td>
+                    <td className="px-2 py-1 text-slate-300">{branchName(r) === NO_BRANCH ? "" : branchName(r)}</td>
+                    <td className="px-2 py-1 font-mono text-slate-200">{r.part.partNo}</td>
+                    <td className="max-w-[200px] truncate px-2 py-1 text-slate-300" title={r.part.description}>{r.part.description}</td>
+                    <td className="px-2 py-1 text-slate-300">{r.part.status || "—"}</td>
+                    <td className="px-2 py-1 font-mono text-slate-200">{r.part.invoiceNo}</td>
+                    <td className="px-2 py-1 tabular-nums text-slate-300">{mdy(r.part.invoiceDate || r.part.poDate || "")}</td>
+                    <td className={`px-2 py-1 text-right tabular-nums ${r.state === "credited" ? "text-slate-500" : (r.days ?? 0) >= 60 ? "font-semibold text-rose-300" : (r.days ?? 0) >= 30 ? "text-amber-300" : "text-slate-300"}`}>{r.days ?? ""}</td>
+                    <td className="px-2 py-1 text-right tabular-nums text-slate-200">{r.value ? money(r.value) : ""}</td>
+                    <td className="px-2 py-1 font-mono text-slate-300">{r.part.raNo}</td>
+                    <td className="px-2 py-1 text-slate-300">
+                      {r.state === "credited" ? (
+                        <span className="inline-flex flex-wrap items-center gap-x-1.5 whitespace-nowrap text-emerald-300">
+                          {isPartCredited(r.part) && (
+                            <span title={r.part.creditedAt ? `Stamped by the ${r.part.creditSource || "Marcone"} API check ${new Date(r.part.creditedAt).toLocaleString("en-US")}` : "Credit # / amount entered on the part"}>
+                              {[r.part.creditNo, r.part.creditAmount ? money(r.part.creditAmount) : "", r.part.creditedAt ? mdy(r.part.creditedAt.slice(0, 10)) : ""].filter(Boolean).join(" · ") || "Credited"}
+                              {r.part.creditedAt ? " · API" : ""}
+                            </span>
+                          )}
+                          {r.statementCredit && (
+                            <span className="rounded border border-emerald-400/30 bg-emerald-500/10 px-1 py-px text-[10px]" title={`On the ${statementLabel} statement: credit ${r.statementCredit.documentNo} (${r.statementCredit.description}, ${mdy(r.statementCredit.docDate)})`}>
+                              Statement {r.statementCredit.documentNo} · {money(Math.abs(r.statementCredit.amount))}
+                            </span>
+                          )}
+                        </span>
+                      ) : (
+                        <span className="text-slate-600">—</span>
+                      )}
+                    </td>
+                    <td className="px-2 py-1 text-slate-300">{r.invoiceOpen ? "Open" : <span className="text-slate-500" title="Not on this statement — already paid, or invoiced after it">—</span>}</td>
+                    <td className="px-2 py-1">
+                      {r.state === "credited" && v.kind === "none" ? (
+                        <span className="whitespace-nowrap text-slate-500" title={r.statementCredit ? "Credited on the Marcone statement — no need to ask Marcone" : "Credited on the part — no need to ask Marcone"}>Not needed</span>
+                      ) : v.kind === "none" ? (
+                        ref ? (
+                          <button type="button" onClick={() => onCheck([ref])} className="rounded border border-white/15 px-1.5 py-px text-[10px] text-slate-300 hover:bg-white/10" title="Look this invoice up on Marcone's API now">Check</button>
+                        ) : (
+                          <span className="text-slate-600" title={v.detail}>—</span>
+                        )
+                      ) : (
+                        <span className={`whitespace-nowrap ${API_TONE[v.kind]}`} title={v.detail}>{v.text}</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+          {shown.length > 0 && (
+            <tfoot>
+              <tr className="border-t border-white/15 bg-white/5 font-semibold text-white">
+                <td colSpan={9} className="px-2 py-1.5">{plural(shown.length, "part")}</td>
+                <td className="px-2 py-1.5 text-right tabular-nums">{money(shownValue)}</td>
+                <td colSpan={4} />
+              </tr>
+            </tfoot>
+          )}
+        </table>
+      </div>
+    </div>
   );
 }
 
