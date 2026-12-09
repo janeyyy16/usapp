@@ -35,7 +35,8 @@ import { isZipCovered, registerZipCoverage } from "@/lib/zipCoverage";
 import { ensureCompanyZipCoverage } from "@/lib/zipCoverageLoader";
 import { isPendingStatus, REPAIR_STATUS_CODES, type Ticket } from "@/lib/ticketData";
 import { formatISODate, todayISO } from "@/lib/localDate";
-import { ACTIVE_LOCATIONS, normalizeLocationName } from "@/lib/locations";
+import { ACTIVE_LOCATIONS, isInactiveBranch, normalizeLocationName } from "@/lib/locations";
+import { sameBranch } from "@/lib/branchName";
 import { CANCEL_REASONS } from "@/lib/operationsBranchMetrics";
 import { canSetCancelledStatus } from "@/lib/roleLabels";
 import { SHORT_PAID_DATA_CLOSE_MESSAGE, shortPaidDataCloseBlocked } from "@/lib/shortPaidDataClose";
@@ -105,8 +106,10 @@ export function NoCoverageTicketsPage({ mod }: { mod: ModuleDef; sub: SubModuleD
     getLocations()
       .then((rows) => {
         setBranchOptions((current) => {
-          const names = new Set(current);
+          // A branch marked inactive in Location Management (0513) isn't offered for new ZIPs.
+          const names = new Set(current.filter((n) => !isInactiveBranch(n) && !rows.some((r) => r.isActive === false && sameBranch(r.location, n))));
           for (const r of rows) {
+            if (r.isActive === false) continue;
             const name = normalizeLocationName(r.location);
             // Same clean-name check as Location Management's coverage branch list.
             if (/[A-Za-z]/.test(name) && !/^\d{3,}/.test(name) && name.length <= 40 && name !== "Philippines" && name !== "Mexico") names.add(name);

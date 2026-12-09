@@ -6,6 +6,7 @@ import type * as Leaflet from "leaflet";
 import type { ModuleDef, SubModuleDef } from "@/lib/modules";
 import { LOCATIONS, normalizeLocationName } from "@/lib/locations";
 import { useAuth } from "@/lib/auth";
+import { ensureInactiveBranches } from "@/lib/inactiveBranchesLoader";
 import { usePersistedTab } from "@/lib/usePersistedTab";
 import { getCompanyMapProvider, type MapProvider } from "@/lib/supabase/companySettings";
 import { loadGoogleMapsScript, getLeaflet, makeGeocoder, attachLeafletResizeFix, createBadgeDivIcon, OSM_TILE_URL, OSM_ATTRIBUTION } from "@/lib/mapEngine";
@@ -13,6 +14,7 @@ import {
   getLocations as sbGetLocations,
   upsertLocation as sbUpsertLocation,
   deleteLocation as sbDeleteLocation,
+  setLocationActive as sbSetLocationActive,
   getPartAddresses as sbGetPartAddresses,
   upsertPartAddress as sbUpsertPartAddress,
   deletePartAddress as sbDeletePartAddress,
@@ -45,6 +47,10 @@ type LocationRow = {
   email: string;
   defaultPartDist: string;
   repTech: string;
+  /** False once marked inactive (migration 0513) — a branch is never deleted. */
+  isActive?: boolean;
+  inactiveSince?: string | null;
+  inactiveByName?: string | null;
   officeLocation?: string;
   deliveryRecipientName?: string;
   checkProcessing?: "Y" | "N";
@@ -909,7 +915,7 @@ export function LocationManagementPage({ mod, sub }: { mod: ModuleDef; sub: SubM
   // their `assigned_branch` when the row is saved.
   const [technicianRoster, setTechnicianRoster] = useState<Array<{ id: string; name: string; assignedBranch: string | null }>>([]);
 
-  const { companyId, ready: authReady } = useAuth();
+  const { companyId, ready: authReady, displayName } = useAuth();
 
   // Load location-management data from Supabase (company-scoped). On the very
   // first load for a company (empty tables), seed the DEFAULT rows so existing
@@ -1684,11 +1690,48 @@ export function LocationManagementPage({ mod, sub }: { mod: ModuleDef; sub: SubM
     resetLocationForm();
   };
 
-  const deleteLocationRow = () => {
-    if (!editingLocationId) return;
-    if (confirm("Are you sure you want to delete this location?")) {
-      removeLocationRow(editingLocationId);
+  // A branch is marked inactive instead of deleted (migration 0513): its
+  // tickets keep the branch, its ZIPs keep routing to it until they're moved
+  // on the Coverage tab, and it drops out of the active-branch lists.
+  const [activeBusy, setActiveBusy] = useState(false);
+  const editingLocationRow = editingLocationId ? locationRows.find((row) => row.id === editingLocationId) ?? null : null;
+  const toggleLocationActive = async () => {
+    const row = editingLocationRow;
+    if (!row) return;
+    if (!isUuid(row.id)) {
+      alert("Save this location first.");
+      return;
+    }
+    const makeInactive = row.isActive !== false;
+    const message = makeInactive
+      ? `Mark ${row.location} inactive?
+
+` +
+        `- Its tickets, open and completed, keep this branch.
+` +
+        `- New tickets from its ZIP codes still come here until you move those ZIPs to another branch on the Coverage tab.
+` +
+        `- It drops out of the active branch lists (Branch Daily Report, Hiring Report, Add ZIP on No-Coverage Tickets).
+
+` +
+        `You can mark it active again any time.`
+      : `Mark ${row.location} active again?`;
+    if (!confirm(message)) return;
+    setActiveBusy(true);
+    try {
+      const saved = await sbSetLocationActive(row.id, !makeInactive, displayName ?? null);
+      const updated = locationRows.map((r) =>
+        r.id === saved.id ? { ...r, isActive: saved.isActive, inactiveSince: saved.inactiveSince, inactiveByName: saved.inactiveByName } : r,
+      );
+      setLocationRows(updated);
+      saveRows(LOCATION_STORAGE_KEY, updated);
+      void ensureInactiveBranches(true).catch((err) => console.warn("Reloading inactive branches failed:", err));
       closeLocationModal();
+    } catch (err) {
+      console.error("Mark location active/inactive failed:", err);
+      alert(`Couldn't mark ${row.location} ${makeInactive ? "inactive" : "active"}: ${err instanceof Error ? err.message : "Unknown error"}`);
+    } finally {
+      setActiveBusy(false);
     }
   };
 
@@ -1722,10 +1765,6 @@ export function LocationManagementPage({ mod, sub }: { mod: ModuleDef; sub: SubM
     })();
   };
 
-  const removeLocationRow = (rowId: string) => {
-    setLocationRows((current) => current.filter((row) => row.id !== rowId));
-    sbDeleteLocation(rowId).catch((err) => console.error("Delete location failed:", err));
-  };
   const removePartRow = (rowId: string) => {
     setPartRows((current) => current.filter((row) => row.id !== rowId));
     sbDeletePartAddress(rowId).catch((err) => console.error("Delete part address failed:", err));
@@ -1808,13 +1847,22 @@ export function LocationManagementPage({ mod, sub }: { mod: ModuleDef; sub: SubM
                 <div>
                   <h2 className="text-2xl font-bold tracking-tight">{editingLocationId ? "Edit Location" : "Add New Location"}</h2>
                   <p className="mt-1 text-sm text-slate-300">Location ID {visibleLocationId}</p>
+                  {editingLocationRow?.isActive === false && (
+                    <p className="mt-1 text-xs font-semibold text-amber-300">
+                      Inactive{editingLocationRow.inactiveSince ? ` since ${new Date(editingLocationRow.inactiveSince).toLocaleDateString("en-US")}` : ""}
+                      {editingLocationRow.inactiveByName ? ` · marked by ${editingLocationRow.inactiveByName}` : ""}
+                      {" "}— its tickets keep this branch; new tickets from its ZIPs still come here until the ZIPs are moved.
+                    </p>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center justify-end gap-3">
                   <button type="button" onClick={closeLocationModal} className="btn hover:bg-slate-800">Cancel</button>
                   <button type="button" onClick={() => { addLocationRow(); }} className="btn btn-primary">{editingLocationId ? "Update" : "Add Location"}</button>
-                  {editingLocationId && (
-                    <button type="button" onClick={deleteLocationRow} className="btn bg-red-600 hover:bg-red-700 border-red-500/50 text-white">Delete</button>
-                  )}
+                  {editingLocationId && (editingLocationRow?.isActive === false ? (
+                    <button type="button" onClick={() => void toggleLocationActive()} disabled={activeBusy} className="btn bg-emerald-600 hover:bg-emerald-700 border-emerald-500/50 text-white disabled:opacity-50">{activeBusy ? "Saving…" : "Mark active"}</button>
+                  ) : (
+                    <button type="button" onClick={() => void toggleLocationActive()} disabled={activeBusy} className="btn bg-amber-600 hover:bg-amber-700 border-amber-500/50 text-white disabled:opacity-50" title="Keeps the branch and its tickets; leaves it out of the active branch lists">{activeBusy ? "Saving…" : "Mark inactive"}</button>
+                  ))}
                 </div>
               </div>
               <div className="p-5">
@@ -2058,7 +2106,7 @@ export function LocationManagementPage({ mod, sub }: { mod: ModuleDef; sub: SubM
               </thead>
               <tbody className="divide-y divide-white/10 text-slate-200">
                 {filteredLocations.map((row, index) => (
-                  <tr key={row.id} className={index % 2 === 0 ? "bg-white/[0.02]" : "bg-white/[0.04]"}>
+                  <tr key={row.id} className={`${index % 2 === 0 ? "bg-white/[0.02]" : "bg-white/[0.04]"} ${row.isActive === false ? "opacity-60" : ""}`}>
                     <td className="px-1.5 py-1.5 align-middle whitespace-nowrap">{row.legacyId || row.id}</td>
                     <td className="px-1.5 py-1.5 align-middle whitespace-nowrap">
                       <button
@@ -2069,6 +2117,14 @@ export function LocationManagementPage({ mod, sub }: { mod: ModuleDef; sub: SubM
                       >
                         {row.location}
                       </button>
+                      {row.isActive === false && (
+                        <span
+                          className="ml-1.5 rounded border border-amber-400/40 bg-amber-500/10 px-1 py-px text-[9px] font-semibold uppercase tracking-wide text-amber-300"
+                          title={`Inactive${row.inactiveSince ? ` since ${new Date(row.inactiveSince).toLocaleDateString("en-US")}` : ""}${row.inactiveByName ? ` (${row.inactiveByName})` : ""}`}
+                        >
+                          Inactive
+                        </span>
+                      )}
                     </td>
                     <td className="px-1.5 py-1.5 align-middle truncate max-w-[160px]" title={row.address1}>{row.address1}</td>
                     <td className="px-1.5 py-1.5 align-middle truncate max-w-[100px]" title={row.address2}>{row.address2}</td>

@@ -75,10 +75,41 @@ export const LOCATIONS = [
  * originally just the Hiring Report's own call (hrCandidates.ts), now
  * shared so it doesn't drift into two different Sets over time.
  */
-export const INACTIVE_BRANCHES = new Set(["Dallas", "Louisville"]);
+//
+// Since migration 0513 the list comes from Location Management (a branch is
+// marked inactive there instead of being deleted): registerInactiveBranches
+// replaces it at sign-in (inactiveBranchesLoader.ts). Until that loads — or
+// if it can't — it's the two branches that were always inactive. Both are
+// updated IN PLACE, so code holding these objects sees the change; read them
+// when you need them, don't copy them at module load.
+export const DEFAULT_INACTIVE_BRANCHES: readonly string[] = ["Dallas", "Louisville"];
+export const INACTIVE_BRANCHES = new Set<string>(DEFAULT_INACTIVE_BRANCHES);
 
 /** LOCATIONS with INACTIVE_BRANCHES filtered out — the actual roster of real, active branches. */
-export const ACTIVE_LOCATIONS = LOCATIONS.filter((l) => !INACTIVE_BRANCHES.has(l));
+export const ACTIVE_LOCATIONS: (typeof LOCATIONS)[number][] = LOCATIONS.filter((l) => !INACTIVE_BRANCHES.has(l));
+
+/** Is this branch inactive? Any spelling ("Jackson,MS" = "Jackson, MS", see branchMatchKey). */
+export function isInactiveBranch(branch: string | null | undefined): boolean {
+  const key = branchMatchKey(branch);
+  if (!key) return false;
+  for (const b of INACTIVE_BRANCHES) if (branchMatchKey(b) === key) return true;
+  return false;
+}
+
+/**
+ * Replace the inactive list with the branches Location Management has marked
+ * inactive (any spelling). Each is stored under its LOCATIONS spelling when it
+ * has one, so INACTIVE_BRANCHES.has("Jackson, MS") works for "Jackson,MS".
+ */
+export function registerInactiveBranches(names: Iterable<string>): void {
+  const canonical = new Map<string, string>(LOCATIONS.map((l) => [branchMatchKey(l), l]));
+  INACTIVE_BRANCHES.clear();
+  for (const n of names) {
+    const key = branchMatchKey(n);
+    if (key) INACTIVE_BRANCHES.add(canonical.get(key) ?? n.trim());
+  }
+  ACTIVE_LOCATIONS.splice(0, ACTIVE_LOCATIONS.length, ...LOCATIONS.filter((l) => !INACTIVE_BRANCHES.has(l)));
+}
 
 // Region groupings for branch-level reporting (Operations Daily Report).
 // Keyed on the canonical LOCATIONS spellings above, since that's what's

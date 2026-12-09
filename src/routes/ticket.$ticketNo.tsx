@@ -810,7 +810,8 @@ function createAuditEntry(params: Omit<AuditLogEntry, "id" | "timestamp">): Audi
 }
 
 // Branches a cancelled ticket's part can be moved to on Truck Stock (CancelledTicketPartsModal).
-const TRUCK_STOCK_TARGET_BRANCHES: string[] = ACTIVE_LOCATIONS.filter((l) => l !== "Philippines");
+// Read each time (not copied at load): Location Management can mark a branch inactive (0513).
+const truckStockTargetBranches = (): string[] => ACTIVE_LOCATIONS.filter((l) => l !== "Philippines");
 
 const PART_FIELD_LABELS: Record<keyof Omit<PartTransactionRow, "id" | "createdBy" | "lastModifiedBy" | "creditedAt" | "creditSource" | "returnRejectReason" | "creditQty" | "creditAmount">, string> = {
   partNo: "Part No",
@@ -10432,9 +10433,9 @@ function TicketDetailsPage() {
         parts={cancelPartsReview.parts}
         settledCount={cancelPartsReview.settledCount}
         justCancelled={cancelPartsReview.justCancelled}
-        truckStockBranches={TRUCK_STOCK_TARGET_BRANCHES}
+        truckStockBranches={truckStockTargetBranches()}
         defaultBranch={
-          TRUCK_STOCK_TARGET_BRANCHES.find((b) => b.toLowerCase() === normalizeLocationName(ticket?.location ?? "").toLowerCase()) ?? ""
+          truckStockTargetBranches().find((b) => b.toLowerCase() === normalizeLocationName(ticket?.location ?? "").toLowerCase()) ?? ""
         }
         onClose={() => setCancelPartsReview((s) => ({ ...s, open: false }))}
         onApply={applyCancelledPartsReview}

@@ -7,6 +7,7 @@
  */
 
 import { supabase } from "./client";
+import { branchMatchKey } from "@/lib/branchName";
 
 // ---- UI row shapes (mirror LocationManagementPage.tsx) ----
 export type LocationRow = {
@@ -30,6 +31,10 @@ export type LocationRow = {
   // about this field (e.g. the Location Management form) don't
   // accidentally reset it — see locToDb below.
   forceUnassigned?: boolean;
+  /** False once marked inactive (migration 0513) — kept, never deleted. Set only by setLocationActive, never by locToDb. */
+  isActive?: boolean;
+  inactiveSince?: string | null;
+  inactiveByName?: string | null;
   officeLocation?: string;
   deliveryRecipientName?: string;
   checkProcessing?: "Y" | "N";
@@ -97,6 +102,9 @@ function locFromDb(r: any): LocationRow {
     defaultPartDist: r.default_part_dist ?? "",
     repTech: r.rep_tech ?? "",
     forceUnassigned: r.force_unassigned === true,
+    isActive: r.is_active !== false,
+    inactiveSince: r.inactive_since ?? null,
+    inactiveByName: r.inactive_by_name ?? null,
     officeLocation: r.office_location ?? "",
     deliveryRecipientName: r.delivery_recipient_name ?? "",
     checkProcessing: yn(r.check_processing),
@@ -215,6 +223,42 @@ export async function upsertLocation(row: LocationRow): Promise<LocationRow> {
   return locFromDb(data);
 }
 
+/**
+ * Mark a branch inactive (or active again) instead of deleting it (migration
+ * 0513). Its tickets and ZIP coverage stay as they are; it drops out of the
+ * active-branch lists. Returns the saved row.
+ */
+export async function setLocationActive(id: string, active: boolean, byName: string | null): Promise<LocationRow> {
+  const { data, error } = await supabase
+    .from("location_mgmt_locations")
+    .update(
+      active
+        ? { is_active: true, inactive_since: null, inactive_by_name: null, updated_at: new Date().toISOString() }
+        : { is_active: false, inactive_since: new Date().toISOString(), inactive_by_name: byName || null, updated_at: new Date().toISOString() },
+    )
+    .eq("id", id)
+    .select("*")
+    .single();
+  if (error) throw new Error(error.message);
+  return locFromDb(data);
+}
+
+/**
+ * Names of the branches marked inactive in Location Management (migration
+ * 0513). A branch with another, active row of the same name counts as active.
+ * Throws if the column isn't there yet.
+ */
+export async function getInactiveBranchNames(): Promise<string[]> {
+  const { data, error } = await supabase.from("location_mgmt_locations").select("location, is_active");
+  if (error) throw new Error(error.message);
+  const rows = (data ?? []) as Array<{ location: string | null; is_active: boolean | null }>;
+  const activeKeys = new Set(rows.filter((r) => r.is_active !== false).map((r) => branchMatchKey(r.location)));
+  return rows
+    .filter((r) => r.is_active === false && r.location && !activeKeys.has(branchMatchKey(r.location)))
+    .map((r) => r.location as string);
+}
+
+/** Only for removing duplicate rows of the same branch (Location Management's clean-up); a real branch is marked inactive instead (setLocationActive). */
 export async function deleteLocation(id: string): Promise<void> {
   if (!/^[0-9a-f-]{36}$/i.test(id)) return; // not yet persisted
   const { error } = await supabase.from("location_mgmt_locations").delete().eq("id", id);

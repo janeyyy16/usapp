@@ -168,6 +168,25 @@ function loadCompanyZipCoverage() {
   })();
 }
 
+// Branches marked inactive in Location Management (migration 0513) — the
+// active-branch lists leave them out. Until this loads (or if it can't) the
+// list is Dallas and Louisville, as before.
+let inactiveBranchesLoaded = false;
+function loadInactiveBranches() {
+  if (inactiveBranchesLoaded) return;
+  inactiveBranchesLoaded = true;
+  (async () => {
+    try {
+      const { ensureInactiveBranches } = await import("./inactiveBranchesLoader");
+      const names = await ensureInactiveBranches();
+      devLog(`📍 Inactive branches: ${names.join(", ") || "none"}.`);
+    } catch (error) {
+      console.warn("Loading inactive branches skipped:", error);
+      inactiveBranchesLoaded = false; // allow retry next login
+    }
+  })();
+}
+
 interface LoginLockoutResult {
   locked: boolean;
   remainingSeconds?: number;
@@ -604,6 +623,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                   // into the runtime zip lookup so newly added areas are
                   // recognized on the create-ticket form.
                   loadCompanyZipCoverage();
+                  loadInactiveBranches();
                 }
               } else {
                 // Legacy fallback: Firestore profile

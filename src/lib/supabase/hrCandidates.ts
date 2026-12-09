@@ -9,7 +9,7 @@
 import { supabase } from "./client";
 import { createNotification } from "./notifications";
 import { LOCATIONS_DATA } from "@/lib/zipCoverage";
-import { INACTIVE_BRANCHES, normalizeLocationForRegionMatch } from "@/lib/locations";
+import { isInactiveBranch, normalizeLocationForRegionMatch } from "@/lib/locations";
 import { storageFileName } from "@/lib/storageFileName";
 import { localISODate } from "@/lib/localDate";
 
@@ -1405,7 +1405,8 @@ const PH_BRANCH_SET = new Set(LOCATIONS_DATA.filter((l) => l.isPhilippines).map(
 // real active branches — INACTIVE_BRANCHES (src/lib/locations.ts) is the
 // shared source of truth for this exclusion, also used by the Branch
 // Daily Report, so it can't drift into two different Sets over time.
-const US_BRANCH_NAMES = LOCATIONS_DATA.filter((l) => !l.isPhilippines && !INACTIVE_BRANCHES.has(l.location)).map((l) => l.location).sort();
+// Read each time (not copied at load): Location Management can mark a branch inactive (0513).
+const usBranchNames = () => LOCATIONS_DATA.filter((l) => !l.isPhilippines && !isInactiveBranch(l.location)).map((l) => l.location).sort();
 const PH_DEPARTMENT_DEFAULTS = ["Claims", "CSR", "Tech Support", "PO", "Operation", "IT"];
 // Same real department, different spelling depending on who typed it in —
 // normalized to the canonical PH_DEPARTMENT_DEFAULTS name so "CSR" and
@@ -1594,8 +1595,9 @@ export async function getHiringReportSections(periodType: HiringReportPeriodType
   // yet — "list branch list" for Technician AND US Staff/Parts Manager,
   // per the user's own instruction (Parts Manager used to only show
   // branches that already had data; now it matches Technician's full list).
-  for (const b of US_BRANCH_NAMES) ensure("technician", b);
-  for (const b of US_BRANCH_NAMES) ensure("parts_manager", b);
+  const usBranches = usBranchNames();
+  for (const b of usBranches) ensure("technician", b);
+  for (const b of usBranches) ensure("parts_manager", b);
   for (const d of PH_DEPARTMENT_DEFAULTS) ensure("philippine_staff", d);
 
   for (const t of targets) {
