@@ -467,7 +467,7 @@ export interface EmployeePayrollRow {
   isTechPortion?: boolean;
   /** Credited paid dates for a fixed salary, capped at ten. */
   fixedPaidDays?: number;
-  /** Paid Day credits (migration 0519) counted in this row's paid days — days with no time that Accounting marked as paid. */
+  /** Paid Day credits (migration 0523) counted in this row's paid days — days with no time that Accounting marked as paid. */
   paidDayCredits?: PaidDayCredit[];
   /** Hourly earnings plus the prorated fixed salary. */
   mixedPay?: MixedPeriodFixedPay & { hourlyHours: number; hourlyPay: number };
@@ -1421,7 +1421,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
   const [sentMarks, setSentMarks] = useState<Map<string, string>>(new Map());
   /** Per-technician "State" pay-mode overrides for the picked period — see payroll_hourly_ot_overrides (migration 0289) and the payrollRows flatMap below, which substitutes this in place of the flat company-rate techHourlyPay when present. */
   const [hourlyOtOverrides, setHourlyOtOverrides] = useState<Map<string, HourlyOtOverride>>(new Map());
-  // Paid Day credits for the picked period (migration 0519).
+  // Paid Day credits for the picked period (migration 0523).
   const [paidDayCredits, setPaidDayCredits] = useState<PaidDayCredit[]>([]);
   const [nextBusy, setNextBusy] = useState(false);
   // One connection per region (US/PH each send payslips from their own
@@ -2477,7 +2477,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
   }, [genStart, genEnd, beginPeriodLoad, endPeriodLoad]);
   useEffect(() => { void loadHourlyOtOverrides(); }, [loadHourlyOtOverrides]);
 
-  // Paid Day credits (migration 0519) — days with no time that count as paid
+  // Paid Day credits (migration 0523) — days with no time that count as paid
   // days for a salary guarantee / fixed salary. Same load-on-change pattern.
   const loadPaidDayCredits = useCallback(async () => {
     if (!genStart || !genEnd || genStart > genEnd) {
@@ -3103,7 +3103,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
       const hoursPaidDates = (dailyHoursByEmployeeId.get(emp.id) ?? [])
         .filter((day) => day.date >= genStart && day.date <= genEnd && day.regular + day.overtime > 0.0005)
         .map((day) => day.date);
-      // Paid Day credits (0519): days with no time Accounting marked as paid —
+      // Paid Day credits (0523): days with no time Accounting marked as paid —
       // they count toward the paid days, never toward hours. Only the ones on
       // a day without hours are listed as credits (the rest change nothing).
       const creditedDates = [...(paidDayCreditDates.get(emp.id) ?? [])].filter((date) => date >= genStart && date <= genEnd);
@@ -3421,7 +3421,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
       // worked out from $474.4069, giving $534.42 against $474.41 + $60.00).
       // Daily records include eligible paid PTO; count each paid date once, up to ten.
       const workedDays = (dailyHoursByEmployeeId.get(emp.id) ?? []).filter((d) => (!genStart || d.date >= genStart) && (!genEnd || d.date <= genEnd) && (d.regular + d.overtime > 0.0005 || !!d.paidHoliday));
-      // Worked / paid-leave dates plus Paid Day credits (0519) — for the fixed
+      // Worked / paid-leave dates plus Paid Day credits (0523) — for the fixed
       // salary's paid days only; hourly pay still comes from hours.
       const officePaidDates = [...new Set([...workedDays.map((d) => d.date), ...creditedDates])].sort();
       const officeCredits = empPaidDayCredits.filter((c) => !workedDays.some((d) => d.date === c.date));

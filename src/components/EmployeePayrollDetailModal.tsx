@@ -112,7 +112,7 @@ interface Props {
   /** Payroll cutoffs (Admin → Payroll Locks, migration 0469). When the shown
    *  range is in a locked period, everything here is view-only. */
   payrollLocks?: PayrollPeriodLock[];
-  /** Accounting may mark a day with no time as a Paid Day (migration 0519) — counts toward a salary guarantee / fixed salary's paid days. Hidden when false. */
+  /** Accounting may mark a day with no time as a Paid Day (migration 0523) — counts toward a salary guarantee / fixed salary's paid days. Hidden when false. */
   canManagePaidDays?: boolean;
   /** Called after a Paid Day credit is added or removed, so the payroll totals reload. */
   onPaidDayCreditsChanged?: () => void | Promise<void>;
@@ -309,7 +309,7 @@ export function EmployeePayrollDetailModal({
   const [downloadingAttendance, setDownloadingAttendance] = useState(false);
   const [loading, setLoading] = useState(true);
   const [attendance, setAttendance] = useState<AttendanceRow[]>([]);
-  // Paid Day credits (migration 0519) in the shown range — removed ones too,
+  // Paid Day credits (migration 0523) in the shown range — removed ones too,
   // for the history list under the table.
   const [paidDayCredits, setPaidDayCredits] = useState<PaidDayCredit[]>([]);
   const [paidDayReload, setPaidDayReload] = useState(0);

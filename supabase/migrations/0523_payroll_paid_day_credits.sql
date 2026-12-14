@@ -1,5 +1,5 @@
 -- =====================================================================
--- 0519 — Paid Day credits: count a day as a paid day without clock times.
+-- 0523 — Paid Day credits: count a day as a paid day without clock times.
 --
 -- Accounting can mark one employee's day (with no time on it) as a paid
 -- day, with a reason. It counts toward the "X of 10 paid days" that size:
@@ -16,7 +16,7 @@
 -- Covered by the payroll lock as a Timecard change (enforce_payroll_lock,
 -- area 'timecard'), against the employee's own payroll (0518).
 --
--- Run once in the Supabase SQL Editor, after 0518. Safe to run again.
+-- Run once in the Supabase SQL Editor, after 0522 (needs 0518). Safe to run again.
 -- =====================================================================
 
 create table if not exists payroll_paid_day_credits (

@@ -1,5 +1,5 @@
 /**
- * Paid Day credits (migration 0519): Accounting marks one employee's day
+ * Paid Day credits (migration 0523): Accounting marks one employee's day
  * (with no time on it) as a paid day, with a reason. It counts toward the
  * "X of 10 paid days" behind a technician's guaranteed minimum and a
  * fixed-salary cutoff — no hours, no overtime, no clock times. Removing one
@@ -42,9 +42,9 @@ const fromRow = (r: Row): PaidDayCredit => ({
   removedByName: r.removed_by_name,
 });
 
-/** Table not there yet (0519 not run) — callers treat it as "no credits". */
+/** Table not there yet (0523 not run) — callers treat it as "no credits". */
 const isMissingTable = (message: string) => /payroll_paid_day_credits|relation .* does not exist|schema cache/i.test(message);
-const NEEDS_MIGRATION = "Paid day credits need migration 0519 — run it in the Supabase SQL Editor first.";
+const NEEDS_MIGRATION = "Paid day credits need migration 0523 — run it in the Supabase SQL Editor first.";
 
 /**
  * Credits dated from..to (inclusive), oldest first. Live ones only unless
