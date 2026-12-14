@@ -16,7 +16,7 @@
 -- Covered by the payroll lock as a Timecard change (enforce_payroll_lock,
 -- area 'timecard'), against the employee's own payroll (0518).
 --
--- Run once in the Supabase SQL Editor, after 0518. Safe to run again.
+-- Run once in the Supabase SQL Editor, after 0522 (needs 0518). Safe to run again.
 -- =====================================================================
 
 create table if not exists payroll_paid_day_credits (

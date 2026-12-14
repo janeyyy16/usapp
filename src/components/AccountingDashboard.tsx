@@ -128,6 +128,7 @@ import { listTicketPhotos, hasTicketPhotos, type TicketPhoto } from "@/lib/fireb
 import { captureHtmlToPdfBlob, captureHtmlPagesToPdfBlob, blobToBase64 } from "@/lib/pdfCapture";
 import { PayslipPreviewModal } from "@/components/PayslipPreviewModal";
 import { computeStateHourlyMatch } from "@/lib/stateHourlyMatch";
+import { checkDeductionsAgainstStateMin, companyBenefitDeductions, deductionMinSummary, type DeductionMinResult } from "@/lib/deductionStateMin";
 import { renderPayslipBodyHtml, renderTechActivitySummaryPageHtml, PAYSLIP_STYLES, formatClockTime, offDaysInRange, ptoDaysInRange, isNonWorkedPayslipRow, type PayslipDailyRow, type EmployeePayslipData } from "@/lib/payslipTemplate";
 import { ActivityLogPanel } from "@/components/ActivityLogPanel";
 import { NewPromotionsButton } from "@/components/NewPromotionsButton";
@@ -473,6 +474,8 @@ export interface EmployeePayrollRow {
   mixedPay?: MixedPeriodFixedPay & { hourlyHours: number; hourlyPay: number };
   /** Tech row only: grossPay split into Finance's summary columns (Reviewed Periods). */
   techSummary?: PayrollReviewAmounts;
+  /** Tech row only: company-benefit deductions vs. the state minimum per workweek (lib/deductionStateMin.ts, migration 0524). Null when there's nothing to check. */
+  deductionMinCheck?: DeductionMinResult | null;
 }
 
 /** "· 1 credited" under a paid-days tag — hover for each Paid Day credit's date, reason and who added it. */
@@ -3331,6 +3334,21 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
         salaryMatch: techGuaranteedSalaryMatch,
       };
       const techGrossPay = includeTech ? centsSummaryTotal(techSummary) : 0;
+      // Company-benefit deductions vs. the state minimum, per workweek — the
+      // same check the Tech Activity Report shows (warning only).
+      const companyDeductions = includeTech && isTechRole(emp) && !isFixed ? companyBenefitDeductions(techCustomItemsByProfile.get(emp.id) ?? []) : [];
+      const deductionMinCheck = companyDeductions.length > 0
+        ? checkDeductionsAgainstStateMin({
+            days: techDailyHours
+              .filter((d) => !d.paidLeave && !d.paidHoliday)
+              .map((d) => ({ date: d.date, regular: d.regular, overtime: d.overtime, state: stateByProfileDate.get(`${emp.id}|${d.date}`) })),
+            periodStart: genStart,
+            periodEnd: genEnd,
+            weeklyOt: techWeeklyOt,
+            extraPay: techGuaranteedSalaryMatch + techHolidayPremium + techTraineeMatch,
+            deductions: companyDeductions,
+          })
+        : null;
 
       const techRow: EmployeePayrollRow | null =
         includeTech && (isTechRole(emp) || techGrossPay > 0)
@@ -3387,6 +3405,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
               grossPayUSD: techGrossPay,
               isTechPortion: true,
               techSummary,
+              deductionMinCheck,
               techWeeklySource: {
                 days: techDailyHours.map((day) => {
                   const state = stateByProfileDate.get(`${emp.id}|${day.date}`) ?? "";
@@ -5948,6 +5967,16 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
                                 <span className={adjustmentsFor(row.employee, row.isTechPortion).length ? "font-normal text-slate-400" : undefined}>
                                   {fmt(row.grossPayUSD)}
                                 </span>
+                                {row.deductionMinCheck?.below && (
+                                  <div className="mt-0.5">
+                                    <span
+                                      title={`${deductionMinSummary(row.deductionMinCheck)}\nCompany-benefit deductions only. Open the Tech Activity Report for the details. Warning only.`}
+                                      className="inline-block whitespace-nowrap rounded-full border border-red-500/50 bg-red-500/15 px-1.5 py-px text-[10px] font-bold text-red-300"
+                                    >
+                                      ⛔ Below state min
+                                    </span>
+                                  </div>
+                                )}
                                 {(() => {
                                   const lines = resolveAdjustmentLines(adjustmentsFor(row.employee, row.isTechPortion), row.grossPayUSD);
                                   if (!lines.length) return null;

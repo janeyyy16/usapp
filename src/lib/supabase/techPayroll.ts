@@ -987,20 +987,30 @@ export interface TechCustomPayItem {
    *  feeds THAT week's FLSA regular rate; null ones are spread over the
    *  period's weeks by hours (AccountingDashboard.tsx's weekly OT premium). */
   workWeekStart: string | null;
+  /** A deduction line for the company's benefit (tools, damage, shortages),
+   *  checked against the state minimum each week (migration 0524). True by
+   *  default; only used on deduction lines (see lib/deductionStateMin.ts). */
+  companyBenefit: boolean;
 }
 
 const CUSTOM_PAY_ITEM_COLUMNS_BASE = "id, profile_id, period_start, period_end, label, value, rate, is_wage_includable";
 // work_week_start is selected separately so custom lines keep loading
-// (without week tags) until migration 0383 is run.
+// (without week tags) until migration 0383 is run — company_benefit the
+// same way until 0524 is run.
 let workWeekColumnMissing = false;
-const customPayItemColumns = () => (workWeekColumnMissing ? CUSTOM_PAY_ITEM_COLUMNS_BASE : CUSTOM_PAY_ITEM_COLUMNS_BASE + ", work_week_start");
+let companyBenefitColumnMissing = false;
+const customPayItemColumns = () =>
+  CUSTOM_PAY_ITEM_COLUMNS_BASE + (workWeekColumnMissing ? "" : ", work_week_start") + (companyBenefitColumnMissing ? "" : ", company_benefit");
 const isMissingWorkWeekColumn = (message: string) => /work_week_start/i.test(message);
+const isMissingCompanyBenefitColumn = (message: string) => /company_benefit/i.test(message);
 
-/** Runs a custom-pay-item query, retrying once without work_week_start if migration 0383 hasn't been run. */
+/** Runs a custom-pay-item query, retrying without work_week_start / company_benefit if migration 0383 / 0524 hasn't been run. */
 async function withWorkWeekFallback<T>(run: (columns: string) => PromiseLike<{ data: T; error: { message: string } | null }>) {
   let result = await run(customPayItemColumns());
-  if (result.error && !workWeekColumnMissing && isMissingWorkWeekColumn(result.error.message)) {
-    workWeekColumnMissing = true;
+  for (let tries = 0; tries < 2 && result.error; tries++) {
+    if (!workWeekColumnMissing && isMissingWorkWeekColumn(result.error.message)) workWeekColumnMissing = true;
+    else if (!companyBenefitColumnMissing && isMissingCompanyBenefitColumn(result.error.message)) companyBenefitColumnMissing = true;
+    else break;
     result = await run(customPayItemColumns());
   }
   return result;
@@ -1017,6 +1027,7 @@ function mapCustomPayItem(r: any): TechCustomPayItem {
     rate: Number(r.rate) || 0,
     isWageIncludable: r.is_wage_includable ?? true,
     workWeekStart: r.work_week_start ?? null,
+    companyBenefit: r.company_benefit ?? true,
   };
 }
 
@@ -1109,7 +1120,7 @@ export async function addTechCustomPayItem(
 /** Update one custom pay line's label/value/rate/wage-includable flag/workweek. */
 export async function updateTechCustomPayItem(
   id: string,
-  fields: { label?: string; value?: number; rate?: number; isWageIncludable?: boolean; workWeekStart?: string | null }
+  fields: { label?: string; value?: number; rate?: number; isWageIncludable?: boolean; workWeekStart?: string | null; companyBenefit?: boolean }
 ): Promise<void> {
   const update: Record<string, unknown> = {};
   if (fields.label !== undefined) update.label = fields.label;
@@ -1117,11 +1128,14 @@ export async function updateTechCustomPayItem(
   if (fields.rate !== undefined) update.rate = fields.rate;
   if (fields.isWageIncludable !== undefined) update.is_wage_includable = fields.isWageIncludable;
   if (fields.workWeekStart !== undefined) update.work_week_start = fields.workWeekStart;
+  if (fields.companyBenefit !== undefined) update.company_benefit = fields.companyBenefit;
   if (Object.keys(update).length === 0) return;
   const { error } = await supabase.from("tech_custom_pay_items").update(update).eq("id", id);
   if (error) {
     throw new Error(isMissingWorkWeekColumn(error.message)
       ? "Setting a week needs database migration 0383 — ask an admin to run it."
+      : isMissingCompanyBenefitColumn(error.message)
+      ? "The Company-benefit checkbox needs database migration 0524 — ask an admin to run it."
       : error.message);
   }
 }
