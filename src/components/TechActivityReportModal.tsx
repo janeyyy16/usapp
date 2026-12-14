@@ -12,6 +12,7 @@ import { getAttendanceForRange, computeMealTimeCredit, splitRegularOvertimeWeekl
 import { getSalaryHistory, rateEffectiveOn, type SalaryEntryRow } from "@/lib/supabase/salary";
 import { stateMinWageOn, COMMISSION_COUNTS_TOWARD_STATE_MIN } from "@/lib/stateMinWage";
 import { computeStateHourlyMatch } from "@/lib/stateHourlyMatch";
+import { checkDeductionsAgainstStateMin, companyBenefitDeductions, isDeductionLine } from "@/lib/deductionStateMin";
 import { isMealAlwaysPaidRole } from "@/lib/roleLabels";
 import {
   REPAIR_TYPES,
@@ -101,7 +102,7 @@ const reportsNeedingNote = new Set<string>();
 type PendingChange =
   | { kind: "rate"; category: string; old: number }
   | { kind: "customAdded"; id: string }
-  | { kind: "customUpdated"; id: string; old: { label?: string; value?: number; rate?: number; isWageIncludable?: boolean; workWeekStart?: string | null } }
+  | { kind: "customUpdated"; id: string; old: { label?: string; value?: number; rate?: number; isWageIncludable?: boolean; workWeekStart?: string | null; companyBenefit?: boolean } }
   | { kind: "customDeleted"; item: TechCustomPayItem }
   | { kind: "taxAdded"; id: string }
   | { kind: "taxUpdated"; id: string; old: { label?: string; mode?: TechTaxMode; amount?: number } }
@@ -701,7 +702,7 @@ export function TechActivityReportModal({
     w.straightPay != null && w.weekHours != null
       ? `Week of ${w.label.slice(3)}: regular rate = (straight-time ${fmt(w.straightPay)} + includable ${fmt(w.includablePay ?? 0)}) ÷ ${w.weekHours.toFixed(3)} hrs = ${fmt(w.regularRate)}/hr. Incentive pay raises the overtime rate above 1.5 × the base rate; this line is that difference. Includable pay counts in the week its custom line is tagged with; untagged pay (and ticket pay) is spread over the weeks by hours.`
       : "Overtime premium on incentive pay: the FLSA weighted regular rate (straight-time wages plus this period's includable incentive/bonus pay, divided by total hours) above the flat hourly rate, × 0.5."
-  const handleCustomLineBlur = async (item: TechCustomPayItem, fields: { label?: string; value?: number; rate?: number; isWageIncludable?: boolean; workWeekStart?: string | null }) => {
+  const handleCustomLineBlur = async (item: TechCustomPayItem, fields: { label?: string; value?: number; rate?: number; isWageIncludable?: boolean; workWeekStart?: string | null; companyBenefit?: boolean }) => {
     // Typing a reimbursement/deduction label switches the line to
     // Reimbursement (unless the type was picked in this same edit).
     if (fields.label !== undefined && fields.isWageIncludable === undefined && item.isWageIncludable && looksLikeReimbursementLabel(fields.label)) {
@@ -858,6 +859,25 @@ export function TechActivityReportModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [owIncentivePay, customItems, techManual, categoryPayments, twoTechPayment, completedTicketsPayment, redoReductionPayment, carryoverTotal, row.techHourlyPay, row.compensationType, companyRegularPayBlended, appliedIsState, matchMin, techTraineeMatch, techHolidayPremium, techGuaranteedSalaryMatch]);
 
+  // Company-benefit deductions vs. the state minimum, per workweek
+  // (lib/deductionStateMin.ts) — live off this report's own custom lines.
+  // A warning only. Fixed-salary techs aren't checked (no hourly floor).
+  const deductionMinCheck = useMemo(() => {
+    if (row.compensationType === "fixed" || loadingStateComparison) return null;
+    const deductions = companyBenefitDeductions(customItems);
+    if (deductions.length === 0) return null;
+    return checkDeductionsAgainstStateMin({
+      days: periodDayInfo.map((d) => ({ date: d.date, ...(dailySplit.get(d.date) ?? { regular: 0, overtime: 0 }), state: d.state })),
+      periodStart,
+      periodEnd,
+      weeklyOt: techWeeklyOt,
+      extraPay: techGuaranteedSalaryMatch + techHolidayPremium + techTraineeMatch,
+      deductions,
+    });
+  }, [row.compensationType, loadingStateComparison, customItems, periodDayInfo, dailySplit, periodStart, periodEnd, techWeeklyOt, techGuaranteedSalaryMatch, techHolidayPremium, techTraineeMatch]);
+  const deductionWeekOf = (lineId: string, weekStart: string | null) =>
+    deductionMinCheck?.weeks.find((w) => w.weekStart === (weekStart ?? deductionMinCheck.assignedWeek.get(lineId)));
+
   // Total Payment: each summary column rounded to the cent, then added up —
   // how Finance's summary (and so Payroll History and the payslip) totals
   // it; rounding only the grand total could land a cent off (Joshua Malloch
@@ -892,7 +912,7 @@ export function TechActivityReportModal({
         case "customUpdated": await updateTechCustomPayItem(idOf(c.id), c.old); customTouched = true; break;
         case "customDeleted": {
           const re = await addTechCustomPayItem(employee.id, periodStart, periodEnd, customItems.length);
-          await updateTechCustomPayItem(re.id, { label: c.item.label, value: c.item.value, rate: c.item.rate, isWageIncludable: c.item.isWageIncludable, workWeekStart: c.item.workWeekStart ?? null });
+          await updateTechCustomPayItem(re.id, { label: c.item.label, value: c.item.value, rate: c.item.rate, isWageIncludable: c.item.isWageIncludable, workWeekStart: c.item.workWeekStart ?? null, ...(c.item.companyBenefit === false ? { companyBenefit: false } : {}) });
           ids.set(c.item.id, re.id);
           customTouched = true;
           break;
@@ -1030,6 +1050,40 @@ export function TechActivityReportModal({
             <p className="mb-4 rounded-md border border-red-400/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
               🔒 {lockedNotice} Nothing on this report can be changed. You can still view the paystub and add Internal Notes; an Admin can reopen the period from Admin → Payroll Locks.
             </p>
+          )}
+          {deductionMinCheck?.below && (
+            <div className="mb-4 rounded-lg border-2 border-red-500 bg-red-950/50 px-4 py-3 text-sm text-red-100">
+              <p className="mb-2 flex items-center gap-2 font-bold tracking-wide text-red-200">
+                <AlertTriangle className="h-4 w-4" /> DEDUCTIONS PUT PAY BELOW STATE MINIMUM
+              </p>
+              <div className="space-y-2">
+                {deductionMinCheck.weeks.map((w) => {
+                  const md = (d: string) => `${d.slice(5, 7)}/${d.slice(8, 10)}`;
+                  const where = w.states.length ? ` (${w.states.join(", ")})` : "";
+                  const minRate = w.hours > 0 ? w.floor / w.hours : 0;
+                  return w.below ? (
+                    <div key={w.weekStart} className="rounded-md border border-red-400/40 bg-black/25 px-3 py-2">
+                      <p className="mb-1 font-semibold">Week of {md(w.from)} – {md(w.to)}{where}</p>
+                      <div className="grid max-w-xl grid-cols-[1fr_auto_auto] gap-x-4 gap-y-0.5 text-xs tabular-nums">
+                        <span>Pay this week, before OT premium</span><span className="text-right">{fmt(w.pay)}</span><span className="text-red-200/70">{w.hours.toFixed(2)} hrs</span>
+                        <span>Company-benefit deductions</span><span className="text-right">−{fmt(w.deductions)}</span><span />
+                        <span>After deductions</span><span className="text-right">{fmt(w.after)}</span><span className="font-semibold text-red-300">= {fmt(w.rateAfter)}/hr</span>
+                        <span>State minimum</span><span className="text-right">{fmt(minRate)}/hr</span><span className="text-red-200/70">floor {fmt(w.floor)}</span>
+                        <span className="col-span-3 my-1 border-t border-dashed border-red-300/30" />
+                        <span className="font-bold text-red-300">Short by {fmt(w.short)}</span><span /><span>Max deduction allowed this week: <b>{fmt(w.maxDeduction)}</b></span>
+                      </div>
+                    </div>
+                  ) : (
+                    <p key={w.weekStart} className="rounded-md border border-emerald-400/25 bg-emerald-500/5 px-3 py-1.5 text-xs text-emerald-200">
+                      Week of {md(w.from)} – {md(w.to)}{where} ✓ OK: {fmt(w.rateAfter)}/hr after deductions
+                    </p>
+                  );
+                })}
+              </div>
+              <p className="mt-2 text-xs text-red-200/80">
+                Counts deduction lines marked Company-benefit (tools, equipment, damage, shortages, chargebacks). Taxes, insurance, garnishments, 401(k) and loan paybacks aren't counted. The OT premium can't be deducted from either. Warning only; nothing is blocked.
+              </p>
+            </div>
           )}
           <fieldset disabled={inputsLocked} className="m-0 min-w-0 border-0 p-0">
           <div className={`grid gap-5 ${comparePaystub ? "lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]" : "lg:grid-cols-[1fr_320px]"}`}>
@@ -1392,6 +1446,32 @@ export function TechActivityReportModal({
                               ))}
                             </select>
                           )}
+                          {isDeductionLine(item) && (
+                            <label
+                              title="Company-benefit deduction (tools, equipment, damage, shortages, chargebacks): it can't take a week's pay below the state minimum, and it's checked for that. Uncheck for taxes, insurance, garnishments, 401(k) or a loan / advance payback."
+                              className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap text-[10px] text-slate-300"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={item.companyBenefit !== false}
+                                disabled={savingCustomId === item.id}
+                                onChange={(e) => handleCustomLineBlur(item, { companyBenefit: e.target.checked })}
+                                className="h-3 w-3 accent-red-500"
+                              />
+                              Co. benefit
+                            </label>
+                          )}
+                          {deductionMinCheck?.belowLineIds.has(item.id) && (() => {
+                            const w = deductionWeekOf(item.id, item.workWeekStart);
+                            return (
+                              <span
+                                title={w ? `Week of ${w.from.slice(5).replace("-", "/")}: pay ${fmt(w.pay)} − ${fmt(w.deductions)} company-benefit deductions = ${fmt(w.after)} (${fmt(w.rateAfter)}/hr). Minimum × ${w.hours.toFixed(2)} hrs = ${fmt(w.floor)}. Max deduction allowed: ${fmt(w.maxDeduction)}.${item.workWeekStart ? "" : " This line has no week, so it's checked against the week with the least room."}` : undefined}
+                                className="whitespace-nowrap rounded-full border border-red-500/50 bg-red-500/15 px-1.5 py-px text-[10px] font-bold text-red-300"
+                              >
+                                ⛔ below min
+                              </span>
+                            );
+                          })()}
                           <input
                             key={`rate:${item.id}:${item.rate}`}
                             type="number" step={0.01}
