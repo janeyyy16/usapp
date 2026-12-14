@@ -14,20 +14,21 @@ export async function fetchPdfBytes(url: string): Promise<Uint8Array> {
 }
 
 /**
- * Renders every page of the PDF at `url` into `holder` (replacing what's
+ * Renders every page of the PDF at `url` (or the bytes `url()` loads — e.g.
+ * a lock box file, LockboxFilePreview.tsx) into `holder` (replacing what's
  * there), each `width` CSS px wide. Resolves with the file's bytes once the
  * last page is drawn; `onFirstPage` fires as soon as page 1 is up. `cancel`
  * stops a render that's no longer wanted (the component unmounted).
  */
 export function renderPdfPages(
-  url: string,
+  url: string | (() => Promise<Uint8Array>),
   holder: HTMLElement,
   opts: { width: (holder: HTMLElement) => number; pageClassName: string; onFirstPage?: () => void }
 ): { done: Promise<Uint8Array | null>; cancel: () => void } {
   let cancelled = false;
   const tasks: { cancel: () => void }[] = [];
   const done = (async () => {
-    const [pdfjs, bytes] = await Promise.all([import("pdfjs-dist/legacy/build/pdf.mjs"), fetchPdfBytes(url)]);
+    const [pdfjs, bytes] = await Promise.all([import("pdfjs-dist/legacy/build/pdf.mjs"), typeof url === "string" ? fetchPdfBytes(url) : url()]);
     if (cancelled) return null;
     pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
     // pdf.js takes ownership of the buffer it's given — hand it a copy so callers keep the bytes.

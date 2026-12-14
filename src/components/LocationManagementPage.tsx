@@ -8,6 +8,8 @@ import { LOCATIONS, normalizeLocationName } from "@/lib/locations";
 import { useAuth } from "@/lib/auth";
 import { ensureInactiveBranches } from "@/lib/inactiveBranchesLoader";
 import { usePersistedTab } from "@/lib/usePersistedTab";
+import { isAdminOrAboveHolder, isCompanySuperAdminRole } from "@/lib/roleLabels";
+import { LocationLockboxesPanel } from "@/components/LocationLockboxesPanel";
 import { getCompanyMapProvider, type MapProvider } from "@/lib/supabase/companySettings";
 import { loadGoogleMapsScript, getLeaflet, makeGeocoder, attachLeafletResizeFix, createBadgeDivIcon, OSM_TILE_URL, OSM_ATTRIBUTION } from "@/lib/mapEngine";
 import {
@@ -863,9 +865,9 @@ function resolveCoverageLocation(query: string, locationRows: LocationRow[], cov
 export function LocationManagementPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) {
   const navigate = useNavigate();
   const goBack = useSmartBack(() => navigate({ to: "/m/$module", params: { module: mod.slug } }));
-  const [activeTab, setActiveTab] = usePersistedTab<"locations" | "parts" | "coverage">(
+  const [activeTab, setActiveTab] = usePersistedTab<"locations" | "parts" | "coverage" | "lockboxes">(
     "ahs:location-management-active-tab",
-    ["locations", "parts", "coverage"],
+    ["locations", "parts", "coverage", "lockboxes"],
     "locations",
   );
   
@@ -915,7 +917,9 @@ export function LocationManagementPage({ mod, sub }: { mod: ModuleDef; sub: SubM
   // their `assigned_branch` when the row is saved.
   const [technicianRoster, setTechnicianRoster] = useState<Array<{ id: string; name: string; assignedBranch: string | null }>>([]);
 
-  const { companyId, ready: authReady, displayName } = useAuth();
+  const { companyId, ready: authReady, displayName, role, extraRoles } = useAuth();
+  // Lock Boxes: only Admin / Super Admin (IT counts) change them (migrations 0525 + 0526 enforce it too).
+  const canEditLockboxes = isAdminOrAboveHolder(role, extraRoles) || isCompanySuperAdminRole(role, extraRoles);
 
   // Load location-management data from Supabase (company-scoped). On the very
   // first load for a company (empty tables), seed the DEFAULT rows so existing
@@ -1820,6 +1824,7 @@ export function LocationManagementPage({ mod, sub }: { mod: ModuleDef; sub: SubM
               { key: "locations", label: "Locations" },
               { key: "parts", label: "Part Addresses" },
               { key: "coverage", label: "Covered Zip Codes" },
+              { key: "lockboxes", label: "Lock Boxes" },
             ].map((tab) => (
               <button
                 key={tab.key}
@@ -2453,6 +2458,14 @@ export function LocationManagementPage({ mod, sub }: { mod: ModuleDef; sub: SubM
             </table>
           </div>
         </section>
+        )}
+
+        {activeTab === "lockboxes" && (
+          <LocationLockboxesPanel
+            branches={locationRows.filter((row) => isUuid(row.id)).map((row) => ({ id: row.id, location: row.location, isActive: row.isActive }))}
+            companyId={companyId}
+            canEdit={canEditLockboxes}
+          />
         )}
       </div>
     </main>

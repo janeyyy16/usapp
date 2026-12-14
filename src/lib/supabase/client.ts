@@ -232,6 +232,17 @@ export function hasSupabaseSession(): boolean {
   return Boolean(supabaseAccessToken);
 }
 
+/**
+ * The signed-in person's database token (refreshed first if it's about to
+ * expire), for app-server endpoints that act on the database AS this person
+ * so its own rules and logs apply — e.g. /api/lockbox-files
+ * (lockboxFilesBridge.ts). Null when signed out.
+ */
+export async function getSupabaseAccessToken(): Promise<string | null> {
+  await ensureTokenBeforeRequest();
+  return supabaseAccessToken;
+}
+
 /** Whatever /api/supabase-token last reported as this account's current_session_id — see the module comment above. */
 export function getCurrentSessionId(): string | null {
   return currentSessionId;

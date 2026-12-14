@@ -28,6 +28,7 @@ import { handleItBypassLoginRequest } from "./lib/server/itBypassLoginBridge";
 import { handleServerStatusRequest } from "./lib/server/serverStatus";
 import { handleStorageUploadRequest } from "./lib/server/storageUploadBridge";
 import { handleEmployeeFilesRequest } from "./lib/server/employeeFilesBridge";
+import { handleLockboxFilesRequest } from "./lib/server/lockboxFilesBridge";
 import { handleTraineeDecisionRequest } from "./lib/server/traineeDecisions";
 import { handleTermsAcceptRequest } from "./lib/server/termsAccept";
 
@@ -241,6 +242,10 @@ export default {
     if (url.pathname === "/api/employee-files") {
       const merged = await resolveServerEnv(env);
       return await handleEmployeeFilesRequest(request, merged);
+    }
+    if (url.pathname === "/api/lockbox-files") {
+      const merged = await resolveServerEnv(env);
+      return await handleLockboxFilesRequest(request, merged);
     }
     if (url.pathname === "/api/storage-upload") {
       const merged = await resolveServerEnv(env);
