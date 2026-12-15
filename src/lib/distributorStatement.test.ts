@@ -125,6 +125,14 @@ describe("matchStatementLines", () => {
     expect(matchStatementLines([lone], parts, byNo, byId).get("invoice:98")).toMatchObject({ branch: "", tickets: [] });
   });
 
+  it("a ticket whose branch is \"Unknown\" takes the PO code's branch", () => {
+    const unknown = t("t9", "SA-5093072", "Unknown");
+    const line = { section: "invoice" as const, lineNo: 97, docDate: "2026-10-01", documentNo: "77644277", description: "SA-5093072-SA", dueDate: "2026-10-31", amount: 175.77, openAmount: 175.77, balanceDue: 0 };
+    const mm = matchStatementLines([line], [], new Map([["SA-5093072", unknown]]), new Map([["t9", unknown]]));
+    expect(mm.get("invoice:97")).toMatchObject({ branch: "San Antonio" });
+    expect(mm.get("invoice:97")!.tickets[0].ticketNo).toBe("SA-5093072");
+  });
+
   it("falls back to the PO #'s ticket, then to its branch code", () => {
     expect(at("79260849")).toMatchObject({ partVia: null, branch: "Columbus" });
     expect(at("79260849").tickets[0].ticketNo).toBe("1009751873-10");

@@ -774,6 +774,120 @@ export async function marconeFindReturnableItems(args: {
   return { success: true, status: result.status, data: raw.returnableItemsList || [] };
 }
 
+/** One RA as /returns/findreturnauthorization returns it (Marcone's Swagger: FindReturnAuthorizationResult). */
+export interface MarconeRaRaw {
+  returnAuthorizationId?: number;
+  customerNumber?: number;
+  referenceNumber?: string | null;
+  enteredDate?: string | null;
+  status?: string | null;
+  trackingNumber?: string | null;
+  returnAuthorizationItems?: Array<{
+    /** The ORIGINAL invoice the returned part was bought on. */
+    invoiceNumber?: number | string;
+    creditMemo?: string | null;
+    creditMemoDate?: string | null;
+    invoiceDate?: string | null;
+    lineNumber?: number;
+    make?: string | null;
+    partNumber?: string | null;
+    partDescription?: string | null;
+    returned?: number;
+    returnReason?: string | null;
+    price?: number;
+    deliveryChargeRefund?: number;
+    isApproved?: boolean;
+    rejectReason?: string | null;
+  }> | null;
+}
+
+const marconeCustNo = () => {
+  const env = (import.meta as any).env || {};
+  return Number(env.VITE_MARCONE_ACCOUNT_NUMBER || env.VITE_MARCONE_CUST_NO || 0);
+};
+
+/**
+ * Read-only RA lookup: POST /returns/findreturnauthorization — every RA
+ * entered in a date range (one call for the whole range, tested 12/15: all
+ * of 2026 in one answer), or one RA by its #. Creates nothing on Marcone.
+ * An empty list is Marcone's answer (no such RA), not a failure.
+ */
+export async function marconeFindReturnAuthorizations(
+  args: { startDate: string; endDate: string } | { raNumber: number },
+): Promise<MarconeApiResult<MarconeRaRaw[]>> {
+  const custNo = marconeCustNo();
+  if (!custNo) return { success: false, error: "Marcone customer number not configured (VITE_MARCONE_CUST_NO)." };
+  const byRa = "raNumber" in args;
+  const body = byRa
+    ? { custNo, lookupType: "ByRANumber", raNumber: args.raNumber }
+    : { custNo, lookupType: "ByDateRange", startDate: `${args.startDate}T00:00:00`, endDate: `${args.endDate}T23:59:59` };
+  const result = await marconeRequest<{ results?: MarconeRaRaw[] | null; errorMessage?: string }>("/returns/findreturnauthorization", {
+    method: "POST",
+    body,
+    // One RA # that Marcone doesn't know is an answer, not an outage.
+    trackHealth: !byRa,
+  });
+  const data = (result.data as { results?: MarconeRaRaw[] | null; errorMessage?: string } | undefined) ?? {};
+  if (!result.success) {
+    // "Return authorization not found." (HTTP 400) is Marcone's answer: none.
+    if (/not found/i.test(data.errorMessage ?? "")) return { success: true, status: result.status, data: [] };
+    return { success: false, status: result.status, error: data.errorMessage || result.error || `HTTP ${result.status ?? "?"}` };
+  }
+  return { success: true, status: result.status, data: data.results ?? [] };
+}
+
+/** One order as /orders/orderstatus returns it (Swagger: OrderInformation) — the fields the statement cross-check reads. */
+export interface MarconeOrderInfoRaw {
+  orderNumber?: string;
+  invoiceNumber?: string;
+  poNumber?: string;
+  orderDate?: string | null;
+  invoiceDate?: string | null;
+  status?: string | null;
+  deliveryCharge?: number | null;
+  salesTax?: number | null;
+  totalCharge?: number | null;
+  shippingMethod?: string | null;
+  shipTo?: { city?: string | null; state?: string | null } | null;
+  warehouse?: { number?: string | null; name?: string | null } | null;
+  orderItems?: Array<{
+    partNumber?: string | null;
+    description?: string | null;
+    price?: number | null;
+    billedPrice?: number | null;
+    ordered?: number | null;
+    shipped?: number | null;
+    returned?: number | null;
+    status?: string | null;
+  }> | null;
+}
+
+/**
+ * Read-only: one invoice on Marcone — POST /orders/orderstatus
+ * ByInvoiceNumber. Its PO #, ship-to, delivery charge, sales tax and total
+ * (total = the statement's Invoice Amt.). notFound: Marcone answered that
+ * it has no such invoice; any other failure is worth asking again.
+ */
+export async function marconeOrderByInvoice(invoiceNumber: string): Promise<MarconeApiResult<MarconeOrderInfoRaw[]> & { notFound?: boolean }> {
+  const custNo = marconeCustNo();
+  if (!custNo) return { success: false, error: "Marcone customer number not configured (VITE_MARCONE_CUST_NO)." };
+  const inv = invoiceNumber.trim();
+  if (!inv) return { success: false, error: "invoiceNumber is required" };
+  const result = await marconeRequest<{ orderResults?: MarconeOrderInfoRaw[] | null; errorMessage?: string }>("/orders/orderstatus", {
+    method: "POST",
+    body: { custNo, lookupType: "ByInvoiceNumber", invoiceNumber: inv },
+    // "Order not found." is an answer here, not an outage.
+    trackHealth: false,
+  });
+  const data = (result.data as { orderResults?: MarconeOrderInfoRaw[] | null; errorMessage?: string } | undefined) ?? {};
+  if (!result.success) {
+    if (/not found/i.test(data.errorMessage ?? "")) return { success: true, status: result.status, data: [], notFound: true };
+    return { success: false, status: result.status, error: data.errorMessage || result.error || `HTTP ${result.status ?? "?"}` };
+  }
+  const orders = data.orderResults ?? [];
+  return { success: true, status: result.status, data: orders, notFound: orders.length === 0 };
+}
+
 export interface MarconeReaQrCode {
   /** Object URL (from a decoded blob) ready to drop straight into an <img src>. */
   imageUrl: string;

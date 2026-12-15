@@ -252,6 +252,8 @@ const BROWSER_ALLOWED: Record<string, string[]> = {
   "/orders/purchaseorder": ["POST"],
   "/orders/trackpackage": ["POST"],
   "/returns/findreturnableitems": ["POST"],
+  // Read-only: RAs by date range / RA # (Marcone Statement's cross-check).
+  "/returns/findreturnauthorization": ["POST"],
   "/returns/requestreturnauthorization": ["POST"],
   "/returns/reaQrCode": ["GET"],
 };

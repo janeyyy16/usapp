@@ -430,6 +430,12 @@ export interface StatementLineMatch {
 /** "79116297-6" → "79116297". */
 export const statementInvoiceKey = (s: string) => (s ?? "").trim().split("-")[0].trim();
 
+/** A ticket's branch, or "" when it isn't one ("Unknown" on 40 tickets, 12/15) — the PO code's branch is used then. */
+export const realBranch = (b: string | null | undefined) => {
+  const t = String(b ?? "").trim();
+  return /^(unknown|n\/?a|none|tbd|-+|\?+)$/i.test(t) ? "" : t;
+};
+
 export const statementLineKey = (l: Pick<StatementLine, "section" | "lineNo">) => `${l.section}:${l.lineNo}`;
 
 /** Every ticket # worth looking up for these lines (from their PO #s). */
@@ -497,7 +503,7 @@ export function matchStatementLines(
         }
       }
     }
-    out.set(statementLineKey(l), { tickets, parts: ps, partVia: via, branch: tickets[0]?.location || po.branch });
+    out.set(statementLineKey(l), { tickets, parts: ps, partVia: via, branch: realBranch(tickets[0]?.location) || po.branch });
   }
   // A line that only names an RA # (an REA# shipping charge, a returned-part credit) with no
   // ticket of its own takes the ticket / branch another line with the same RA # was tied to.

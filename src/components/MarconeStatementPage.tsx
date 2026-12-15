@@ -6,10 +6,15 @@
  * lines that carry its invoice # / Credit # / RA #. A month is added by
  * uploading the statement PDF; it's read in the browser, checked against
  * the statement's own totals, then saved. Rules: lib/distributorStatement.ts.
+ *
+ * "Check with Marcone" (0529) looks the statement's RAs and invoices up on
+ * Marcone's API (read-only) and saves the answers: each REA# charge / RA
+ * credit gets its branch from AHS and from Marcone, compared, and each
+ * invoice its delivery charge, tax and total. Rules: lib/marconeCrossCheck.ts.
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { AlertTriangle, CheckCircle2, ChevronLeft, Download, Loader2, PackageX, RefreshCw, Search, Trash2, Upload, X, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronLeft, Download, Loader2, PackageX, RefreshCw, Search, ShieldCheck, Square, Trash2, Upload, X, XCircle } from "lucide-react";
 import { toast } from "sonner";
 import type { ModuleDef, SubModuleDef } from "@/lib/modules";
 import { useSmartBack } from "@/hooks/useSmartBack";
@@ -57,6 +62,26 @@ import {
   saveStatement,
   type SavedStatement,
 } from "@/lib/supabase/distributorStatements";
+import {
+  RA_BRANCH_LABEL,
+  RA_REVIEW_STATES,
+  branchLabel,
+  invoiceCrossCheck,
+  invoiceFromApi,
+  invoiceNotFound,
+  isRaLine,
+  raBranchChecker,
+  raFromApi,
+  raLookupRange,
+  raNotFound,
+  type InvoiceCrossCheck,
+  type MarconeInvoiceInfo,
+  type MarconeRa,
+  type RaBranchCheck,
+  type RaBranchState,
+} from "@/lib/marconeCrossCheck";
+import { marconeFindReturnAuthorizations, marconeOrderByInvoice } from "@/lib/marconeApi";
+import { getMarconeInvoices, getMarconeRas, getStatementPosByInvoice, isLookupsMigrationMissing, saveMarconeLookups } from "@/lib/supabase/marconeLookups";
 
 const usd = (n: number) => Math.abs(n).toLocaleString("en-US", { style: "currency", currency: "USD" });
 /** As printed: negatives in brackets. */
@@ -84,10 +109,57 @@ const todayIso = () => {
 type ApiCheck = { loading: true } | { loading: false; invoice: DistributorInvoice };
 const API_CONCURRENCY = 4; // same as Marcone & Encompass Parts
 type AhsFilter = "" | "no-ticket" | "no-part";
-type SortKey = "docDate" | "documentNo" | "description" | "ticket" | "branch" | "dueDate" | "amount" | "balanceDue";
+type SortKey = "docDate" | "documentNo" | "description" | "ticket" | "branch" | "dueDate" | "amount" | "balanceDue" | "delivery";
+
+/** A line's kind on the page: the statement's own type, or a return label once Marcone shows an invoice on a PO # is one (isReturnLabel). */
+type LineKind = StatementLineType | "return-label";
+const LINE_KIND_LABEL: Record<LineKind, string> = { ...STATEMENT_LINE_TYPE_LABEL, "return-label": "Return label" };
 
 const NO_BRANCH = "(no branch)";
-const branchOf = (m: StatementLineMatch | undefined) => (m?.branch ? uniqueBranches([m.branch])[0] ?? m.branch : "");
+const branchOf = (m: StatementLineMatch | undefined) => branchLabel(m?.branch);
+
+/** Cross-check filter: RA lines (REA# charges, RA credits) by how their branch was found; invoice lines by Marcone's answer. */
+type CheckFilter = "" | "ra-confirmed" | "ra-one-side" | "ra-review" | "ra-unchecked" | "inv-flagged" | "inv-unchecked";
+const CHECK_FILTER_LABEL: Record<Exclude<CheckFilter, "">, string> = {
+  "ra-confirmed": "RA: AHS + Marcone agree",
+  "ra-one-side": "RA: one side only",
+  "ra-review": "RA: needs review",
+  "ra-unchecked": "RA: not checked on Marcone",
+  "inv-flagged": "Invoice: doesn't match Marcone / AHS",
+  "inv-unchecked": "Invoice: not checked on Marcone",
+};
+const raFilterHit = (f: CheckFilter, s: RaBranchState) =>
+  f === "ra-confirmed" ? s === "confirmed" : f === "ra-one-side" ? s === "ahs" || s === "marcone" : f === "ra-review" ? RA_REVIEW_STATES.includes(s) : f === "ra-unchecked" ? s === "unchecked" : false;
+const RA_STATE_TONE: Record<RaBranchState, string> = {
+  confirmed: "border-emerald-400/40 bg-emerald-500/15 text-emerald-200",
+  ahs: "border-sky-400/40 bg-sky-500/15 text-sky-200",
+  marcone: "border-sky-400/40 bg-sky-500/15 text-sky-200",
+  conflict: "border-rose-400/50 bg-rose-500/15 text-rose-200",
+  split: "border-rose-400/50 bg-rose-500/15 text-rose-200",
+  none: "border-amber-400/40 bg-amber-500/15 text-amber-200",
+  unchecked: "border-white/15 bg-white/5 text-slate-400",
+};
+const RA_STATE_SHORT: Record<RaBranchState, string> = {
+  confirmed: "✓ AHS + Marcone",
+  ahs: "AHS",
+  marcone: "Marcone",
+  conflict: "AHS ≠ Marcone",
+  split: "2+ branches",
+  none: "Review",
+  unchecked: "Not checked",
+};
+const MARCONE_CONCURRENCY = 4;
+/** "Not found" answers are asked again after a week (Marcone may have been behind). */
+const NOT_FOUND_RECHECK_MS = 7 * 86_400_000;
+
+/** Runs `work` over items a few at a time; stops taking new items once `stop()` is true. */
+async function inPool<T>(items: T[], concurrency: number, stop: () => boolean, work: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length && !stop()) await work(items[next++]);
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
+}
 
 export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDef }) {
   const navigate = useNavigate();
@@ -112,12 +184,24 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
   const [branch, setBranch] = useState("");
   const [balanceOnly, setBalanceOnly] = useState(false);
   const [ahsFilter, setAhsFilter] = useState<AhsFilter>("");
-  const [typeFilter, setTypeFilter] = useState<StatementLineType | "">("");
+  const [typeFilter, setTypeFilter] = useState<LineKind | "">("");
   const [partFilter, setPartFilter] = useState<PartFilter>("open");
   const [partScope, setPartScope] = useState<PartScope>("month");
   const [apiChecks, setApiChecks] = useState<Record<string, ApiCheck>>({});
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 } | null>(null);
   const [showAll, setShowAll] = useState(false);
+
+  // Marcone's saved answers for the cross-check (0529): RAs, invoice lookups, and
+  // the PO # printed for an RA's original invoice on any saved statement.
+  const [mRas, setMRas] = useState<Map<string, MarconeRa>>(() => new Map());
+  const [mInvoices, setMInvoices] = useState<Map<string, MarconeInvoiceInfo>>(() => new Map());
+  const [stmtPos, setStmtPos] = useState<Map<string, string>>(() => new Map());
+  const [lookupsFor, setLookupsFor] = useState("");
+  const [lookupsError, setLookupsError] = useState<string | null>(null);
+  const [lookupsMissing, setLookupsMissing] = useState(false);
+  const [mCheck, setMCheck] = useState<null | { phase: "ras" | "invoices"; done: number; total: number; failed: number }>(null);
+  const stopCheck = useRef(false);
+  const [checkFilter, setCheckFilter] = useState<CheckFilter>("");
 
   const fileInput = useRef<HTMLInputElement>(null);
   const [upload, setUpload] = useState<{ fileName: string; reading: boolean; parsed?: ParsedStatement; error?: string } | null>(null);
@@ -175,8 +259,9 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
           if (!parts) setParts(ps);
           const docs = new Set(ls.map((l) => l.documentNo));
           const ras = new Set(ls.map((l) => statementRaNo(l.description)).filter(Boolean) as string[]);
+          // Every part with an invoice #, Credit # or RA # — the RA cross-check reaches parts on other statements' invoices.
           const ticketIds = ps
-            .filter((p) => docs.has(statementInvoiceKey(p.invoiceNo)) || docs.has(statementInvoiceKey(p.creditNo)) || ras.has(p.raNo.trim()) || !!statementInvoiceKey(p.invoiceNo))
+            .filter((p) => docs.has(statementInvoiceKey(p.invoiceNo)) || docs.has(statementInvoiceKey(p.creditNo)) || ras.has(p.raNo.trim()) || !!statementInvoiceKey(p.invoiceNo) || !!p.creditNo.trim() || !!p.raNo.trim())
             .map((p) => p.ticketId)
             .filter(Boolean) as string[];
           const t = await getStatementTickets(statementTicketCandidates(ls), ticketIds);
@@ -196,11 +281,76 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId]);
 
+  // Marcone's saved answers for this statement's lines (read-only; nothing is asked of Marcone here).
+  useEffect(() => {
+    if (!linesFor || linesFor !== selectedId) return;
+    let cancelled = false;
+    const ls = lines;
+    (async () => {
+      try {
+        const ras = await getMarconeRas(ls.filter(isRaLine).map((l) => statementRaNo(l.description) ?? ""));
+        const raInvoices = [...ras.values()].flatMap((r) => r.items.map((i) => i.invoiceNo)).filter(Boolean);
+        const lineInvoices = ls.filter((l) => statementLineType(l) === "po-invoice").map((l) => statementInvoiceKey(l.documentNo));
+        const invoices = await getMarconeInvoices([...lineInvoices, ...raInvoices]);
+        const pos = await getStatementPosByInvoice(raInvoices.filter((i) => !invoices.get(i)?.found));
+        if (cancelled) return;
+        setMRas(ras);
+        setMInvoices(invoices);
+        setStmtPos(pos);
+        setLookupsError(null);
+        setLookupsMissing(false);
+        setLookupsFor(linesFor);
+      } catch (e) {
+        if (cancelled) return;
+        const msg = e instanceof Error ? e.message : String(e);
+        setLookupsMissing(isLookupsMigrationMissing(msg) || /migration 0529/.test(msg));
+        setLookupsError(msg);
+        setLookupsFor(linesFor);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [linesFor, selectedId]);
+
   const matches = useMemo(
     () => (parts && tickets ? matchStatementLines(lines, parts, tickets.byNo, tickets.byId) : new Map<string, StatementLineMatch>()),
     [lines, parts, tickets],
   );
   const ahsReady = !!(parts && tickets);
+
+  // Each REA# charge / RA credit: its branch from AHS and from Marcone, compared (lib/marconeCrossCheck.ts).
+  const raChecks = useMemo(() => {
+    const out = new Map<string, RaBranchCheck>();
+    if (!parts || !tickets) return out;
+    const check = raBranchChecker({ ras: mRas, invoices: mInvoices, statementPos: stmtPos, parts, ticketsById: tickets.byId });
+    for (const l of lines) {
+      const ra = isRaLine(l) ? statementRaNo(l.description) : null;
+      if (ra) out.set(statementLineKey(l), check(ra, matches.get(statementLineKey(l))));
+    }
+    return out;
+  }, [lines, matches, parts, tickets, mRas, mInvoices, stmtPos]);
+  // Each invoice on a PO: Marcone's answer (delivery charge, tax, total, PO #) and what doesn't match.
+  const invoiceChecks = useMemo(() => {
+    const out = new Map<string, InvoiceCrossCheck>();
+    for (const l of lines) {
+      if (statementLineType(l) !== "po-invoice") continue;
+      const k = statementLineKey(l);
+      out.set(k, invoiceCrossCheck(l, matches.get(k), mInvoices.get(statementInvoiceKey(l.documentNo))));
+    }
+    return out;
+  }, [lines, matches, mInvoices]);
+  /** The branch a line counts under: an RA line's agreed branch, else the AHS ticket's, else the PO code's. */
+  const lineBranch = useCallback(
+    (l: StatementLine) => {
+      const k = statementLineKey(l);
+      const rc = raChecks.get(k);
+      return rc ? rc.branch : branchOf(matches.get(k));
+    },
+    [raChecks, matches],
+  );
+  const kindOf = useCallback((l: StatementLine): LineKind => (invoiceChecks.get(statementLineKey(l))?.returnLabel ? "return-label" : statementLineType(l)), [invoiceChecks]);
   const totals = useMemo(() => statementTotals(lines), [lines]);
 
   // Marcone parts with an invoice # that are sitting unused, were returned, or have been credited back (by the part itself).
@@ -264,12 +414,15 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
   // the RA # ties to a ticket (an AHS part with it, or the same RA's returned-part credit).
   const shipping = useMemo(() => {
     const byBranchShip = new Map<string, { amount: number; count: number }>();
+    const states: Record<RaBranchState, number> = { confirmed: 0, ahs: 0, marcone: 0, conflict: 0, split: 0, none: 0, unchecked: 0 };
     let amount = 0;
     let tied = 0;
     for (const l of lines) {
       if (statementLineType(l) !== "shipping") continue;
-      const b = branchOf(matches.get(statementLineKey(l))) || NO_BRANCH;
+      const b = lineBranch(l) || NO_BRANCH;
       if (b !== NO_BRANCH) tied++;
+      const rc = raChecks.get(statementLineKey(l));
+      if (rc) states[rc.state]++;
       amount += l.openAmount;
       const g = byBranchShip.get(b) ?? { amount: 0, count: 0 };
       g.amount += l.openAmount;
@@ -277,34 +430,98 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
       byBranchShip.set(b, g);
     }
     const count = [...byBranchShip.values()].reduce((s, g) => s + g.count, 0);
-    return { amount: round2(amount), count, tied, byBranch: byBranchShip };
-  }, [lines, matches]);
+    const review = states.conflict + states.split + states.none;
+    return { amount: round2(amount), count, tied, byBranch: byBranchShip, states, review };
+  }, [lines, lineBranch, raChecks]);
   const shippingHere = branch ? shipping.byBranch.get(branch) ?? { amount: 0, count: 0 } : { amount: shipping.amount, count: shipping.count };
+
+  // Delivery charges on this statement's invoices, from Marcone's invoice lookups (the statement prints one total per invoice).
+  const delivery = useMemo(() => {
+    const byBranchDel = new Map<string, { amount: number; count: number }>();
+    let invoices = 0;
+    let checked = 0;
+    let found = 0;
+    let flagged = 0;
+    let amount = 0;
+    let tax = 0;
+    const labels = { count: 0, amount: 0, byBranch: new Map<string, { amount: number; count: number }>() };
+    for (const l of lines) {
+      if (statementLineType(l) !== "po-invoice") continue;
+      invoices++;
+      const c = invoiceChecks.get(statementLineKey(l));
+      if (c?.flags.length) flagged++;
+      if (!c?.info) continue;
+      checked++;
+      if (!c.info.found) continue;
+      found++;
+      if (c.returnLabel) {
+        // A return label's charge is the label — not delivery of parts, not an REA# charge.
+        const lb = lineBranch(l) || NO_BRANCH;
+        const lg = labels.byBranch.get(lb) ?? { amount: 0, count: 0 };
+        lg.amount += c.info.deliveryCharge ?? 0;
+        lg.count++;
+        labels.byBranch.set(lb, lg);
+        labels.count++;
+        labels.amount += c.info.deliveryCharge ?? 0;
+        continue;
+      }
+      const d = c.info.deliveryCharge ?? 0;
+      amount += d;
+      tax += c.info.salesTax ?? 0;
+      const b = lineBranch(l) || NO_BRANCH;
+      const g = byBranchDel.get(b) ?? { amount: 0, count: 0 };
+      g.amount += d;
+      g.count++;
+      byBranchDel.set(b, g);
+    }
+    return { invoices, checked, found, flagged, amount: round2(amount), tax: round2(tax), byBranch: byBranchDel, parts: found - labels.count, labels: { ...labels, amount: round2(labels.amount) } };
+  }, [lines, invoiceChecks, lineBranch]);
+  const deliveryHere = branch ? delivery.byBranch.get(branch) ?? { amount: 0, count: 0 } : { amount: delivery.amount, count: delivery.parts };
+  const labelsHere = branch ? delivery.labels.byBranch.get(branch) ?? { amount: 0, count: 0 } : { amount: delivery.labels.amount, count: delivery.labels.count };
 
   const branchOptions = useMemo(() => {
     const set = new Set<string>();
-    for (const l of lines) set.add(branchOf(matches.get(statementLineKey(l))) || NO_BRANCH);
+    for (const l of lines) set.add(lineBranch(l) || NO_BRANCH);
     return [...set].sort((a, b) => (a === NO_BRANCH ? 1 : b === NO_BRANCH ? -1 : a.localeCompare(b)));
-  }, [lines, matches]);
+  }, [lines, lineBranch]);
 
   const sectionLines = useMemo(() => lines.filter((l) => l.section === tab), [lines, tab]);
   const shown = useMemo(() => {
     const q = search.trim().toLowerCase();
     const filtered = sectionLines.filter((l) => {
-      const m = matches.get(statementLineKey(l));
+      const k = statementLineKey(l);
+      const m = matches.get(k);
       if (balanceOnly && round2(l.balanceDue) === 0) return false;
-      if (typeFilter && statementLineType(l) !== typeFilter) return false;
-      if (branch && (branchOf(m) || NO_BRANCH) !== branch) return false;
+      if (typeFilter && kindOf(l) !== typeFilter) return false;
+      if (branch && (lineBranch(l) || NO_BRANCH) !== branch) return false;
       if (ahsFilter === "no-ticket" && (!ahsReady || m?.tickets.length)) return false;
       if (ahsFilter === "no-part" && (!ahsReady || m?.parts.length)) return false;
+      if (checkFilter) {
+        const rc = raChecks.get(k);
+        const ic = invoiceChecks.get(k);
+        if (checkFilter.startsWith("ra-") ? !rc || !raFilterHit(checkFilter, rc.state) : checkFilter === "inv-flagged" ? !ic?.flags.length : !ic || !!ic.info) return false;
+      }
       if (!q) return true;
-      return [l.documentNo, l.description, mdy(l.docDate), ...(m?.tickets.map((t) => t.ticketNo) ?? []), ...(m?.parts.map((p) => p.partNo) ?? [])].some((v) => v.toLowerCase().includes(q));
+      const rc = raChecks.get(k);
+      return [
+        l.documentNo,
+        l.description,
+        mdy(l.docDate),
+        ...(m?.tickets.map((t) => t.ticketNo) ?? []),
+        ...(m?.parts.map((p) => p.partNo) ?? []),
+        ...(rc?.ra?.items.map((i) => i.invoiceNo) ?? []),
+        invoiceChecks.get(k)?.info?.poNumber ?? "",
+      ].some((v) => v.toLowerCase().includes(q));
     });
     if (!sort) return filtered;
     const val = (l: StatementLine): string | number => {
       const m = matches.get(statementLineKey(l));
       if (sort.key === "ticket") return m?.tickets[0]?.ticketNo ?? "";
-      if (sort.key === "branch") return branchOf(m);
+      if (sort.key === "branch") return lineBranch(l);
+      if (sort.key === "delivery") {
+        const c = invoiceChecks.get(statementLineKey(l));
+        return c && !c.returnLabel ? c.info?.deliveryCharge ?? -1 : -1;
+      }
       return l[sort.key];
     };
     return [...filtered].sort((a, b) => {
@@ -313,14 +530,24 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
       const c = typeof va === "number" && typeof vb === "number" ? va - vb : String(va).localeCompare(String(vb), undefined, { numeric: true });
       return c * sort.dir || a.lineNo - b.lineNo;
     });
-  }, [sectionLines, matches, ahsReady, search, branch, balanceOnly, ahsFilter, typeFilter, sort]);
+  }, [sectionLines, matches, ahsReady, search, branch, balanceOnly, ahsFilter, typeFilter, sort, checkFilter, raChecks, invoiceChecks, lineBranch, kindOf]);
   const shownTotals = useMemo(() => statementTotals(shown), [shown]);
+  const shownDelivery = useMemo(
+    () =>
+      round2(
+        shown.reduce((s, l) => {
+          const c = invoiceChecks.get(statementLineKey(l));
+          return s + (c && !c.returnLabel ? c.info?.deliveryCharge ?? 0 : 0);
+        }, 0),
+      ),
+    [shown, invoiceChecks],
+  );
   const visibleRows = showAll ? shown : shown.slice(0, ROW_CAP);
 
   const byBranch = useMemo(() => {
     const m = new Map<string, { invoices: number; invoiceAmt: number; balanceDue: number; shipping: number; shippingCount: number; credits: number; creditAmt: number }>();
     for (const l of lines) {
-      const b = branchOf(matches.get(statementLineKey(l))) || NO_BRANCH;
+      const b = lineBranch(l) || NO_BRANCH;
       const g = m.get(b) ?? { invoices: 0, invoiceAmt: 0, balanceDue: 0, shipping: 0, shippingCount: 0, credits: 0, creditAmt: 0 };
       if (l.section === "invoice") {
         g.invoices++;
@@ -336,8 +563,133 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
       }
       m.set(b, g);
     }
-    return [...m.entries()].map(([b, g]) => ({ branch: b, ...g })).sort((a, b) => (a.branch === NO_BRANCH ? 1 : b.branch === NO_BRANCH ? -1 : b.invoiceAmt - a.invoiceAmt));
-  }, [lines, matches]);
+    return [...m.entries()]
+      .map(([b, g]) => ({
+        branch: b,
+        ...g,
+        delivery: round2(delivery.byBranch.get(b)?.amount ?? 0),
+        deliveryCount: delivery.byBranch.get(b)?.count ?? 0,
+        labels: round2(delivery.labels.byBranch.get(b)?.amount ?? 0),
+        labelCount: delivery.labels.byBranch.get(b)?.count ?? 0,
+      }))
+      .sort((a, b) => (a.branch === NO_BRANCH ? 1 : b.branch === NO_BRANCH ? -1 : b.invoiceAmt - a.invoiceAmt));
+  }, [lines, lineBranch, delivery]);
+
+  // ── Check with Marcone (read-only lookups; the answers are saved for everyone, 0529) ──
+  // 1. RAs on this statement's REA# charges / RA credits: one date-range lookup, then one at a time for any older RA.
+  // 2. Invoices: each RA's original invoices whose PO # isn't known yet, then every invoice on the statement (delivery charge).
+  const toCheck = useMemo(() => {
+    const raNos = [...new Set(lines.filter(isRaLine).map((l) => statementRaNo(l.description) ?? "").filter(Boolean))];
+    const stale = (i: MarconeInvoiceInfo | undefined) => !i || (!i.found && Date.now() - Date.parse(i.lookedUpAt || "") > NOT_FOUND_RECHECK_MS);
+    const raInvoices = [...new Set([...raChecks.values()].flatMap((c) => c.invoicesToLookUp))];
+    const lineInvoices = [...new Set(lines.filter((l) => statementLineType(l) === "po-invoice").map((l) => statementInvoiceKey(l.documentNo)))].filter((i) => stale(mInvoices.get(i)));
+    return { ras: raNos.filter((r) => !mRas.has(r)), invoices: [...new Set([...raInvoices, ...lineInvoices])] };
+  }, [lines, raChecks, mRas, mInvoices]);
+
+  const runMarconeCheck = async () => {
+    if (mCheck || lookupsMissing) return;
+    stopCheck.current = false;
+    const stop = () => stopCheck.current;
+    const ras = new Map(mRas);
+    const invs = new Map(mInvoices);
+    const pos = new Map(stmtPos);
+    let failed = 0;
+    let firstError = "";
+    try {
+      // 1. RAs
+      let missing = toCheck.ras.filter((r) => !ras.has(r));
+      if (missing.length) {
+        setMCheck({ phase: "ras", done: 0, total: missing.length, failed: 0 });
+        const range = raLookupRange(lines.filter((l) => isRaLine(l) && missing.includes(statementRaNo(l.description) ?? "")));
+        if (range) {
+          const res = await marconeFindReturnAuthorizations(range);
+          if (!res.success) throw new Error(`Marcone RA lookup failed: ${res.error}`);
+          const got = (res.data ?? []).map(raFromApi).filter((r): r is MarconeRa => !!r);
+          // Every RA in the range is saved — later statements need them too.
+          for (let i = 0; i < got.length; i += 500) await saveMarconeLookups(got.slice(i, i + 500), []);
+          for (const r of got) ras.set(r.raNo, r);
+          setMRas(new Map(ras));
+        }
+        missing = missing.filter((r) => !ras.has(r));
+        let done = toCheck.ras.length - missing.length;
+        let pending: MarconeRa[] = [];
+        const flush = async () => {
+          if (!pending.length) return;
+          const batch = pending;
+          pending = [];
+          await saveMarconeLookups(batch, []);
+          setMRas(new Map(ras));
+        };
+        setMCheck({ phase: "ras", done, total: toCheck.ras.length, failed });
+        await inPool(missing, MARCONE_CONCURRENCY, stop, async (raNo) => {
+          const res = await marconeFindReturnAuthorizations({ raNumber: Number(raNo) });
+          if (res.success) {
+            const r = (res.data ?? []).map(raFromApi).find((x) => x?.raNo === raNo) ?? raNotFound(raNo);
+            ras.set(raNo, r);
+            pending.push(r);
+          } else {
+            failed++;
+            firstError ||= res.error ?? "";
+          }
+          done++;
+          setMCheck({ phase: "ras", done, total: toCheck.ras.length, failed });
+          if (pending.length >= 25) await flush();
+        });
+        await flush();
+      }
+      if (stop()) {
+        toast.message("Stopped — what was looked up so far is saved.");
+        return;
+      }
+
+      // 2. Invoices: the RAs' original invoices first (their PO # gives the branch), then the statement's own.
+      const checker = raBranchChecker({ ras, invoices: invs, statementPos: pos, parts: parts ?? [], ticketsById: tickets?.byId ?? new Map() });
+      const raInvoices = [...new Set(lines.filter(isRaLine).flatMap((l) => checker(statementRaNo(l.description) ?? "").invoicesToLookUp))];
+      const printed = await getStatementPosByInvoice(raInvoices);
+      for (const [k, v] of printed) pos.set(k, v);
+      setStmtPos(new Map(pos));
+      const raSet = new Set(raInvoices);
+      const todo = [...new Set([...raInvoices.filter((i) => !pos.has(i)), ...toCheck.invoices.filter((i) => !raSet.has(i))])];
+      if (todo.length) {
+        let done = 0;
+        let pending: MarconeInvoiceInfo[] = [];
+        const flush = async () => {
+          if (!pending.length) return;
+          const batch = pending;
+          pending = [];
+          await saveMarconeLookups([], batch);
+          setMInvoices(new Map(invs));
+        };
+        setMCheck({ phase: "invoices", done, total: todo.length, failed });
+        await inPool(todo, MARCONE_CONCURRENCY, stop, async (inv) => {
+          const res = await marconeOrderByInvoice(inv);
+          if (res.success) {
+            const info = res.notFound ? invoiceNotFound(inv, "Order not found.") : invoiceFromApi(inv, res.data ?? []);
+            invs.set(inv, { ...info, lookedUpAt: new Date().toISOString() });
+            pending.push(info);
+          } else {
+            failed++;
+            firstError ||= res.error ?? "";
+          }
+          done++;
+          setMCheck({ phase: "invoices", done, total: todo.length, failed });
+          if (pending.length >= 25) await flush();
+        });
+        await flush();
+      }
+      if (stop()) toast.message("Stopped — what was looked up so far is saved.");
+      else if (failed) toast.warning(`Checked with Marcone — ${plural(failed, "lookup")} didn't go through${firstError ? ` (${firstError})` : ""}. Run it again to retry those.`);
+      else toast.success("Checked with Marcone — saved for everyone.");
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (isLookupsMigrationMissing(msg)) setLookupsMissing(true);
+      toast.error(msg);
+      setMRas(new Map(ras));
+      setMInvoices(new Map(invs));
+    } finally {
+      setMCheck(null);
+    }
+  };
 
   const toggleSort = (key: SortKey) =>
     setSort((s) => (s?.key === key ? (s.dir === 1 ? { key, dir: -1 } : null) : { key, dir: key === "amount" || key === "balanceDue" ? -1 : 1 }));
@@ -395,29 +747,76 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
       [`Balance Due ${mdy(selected.balanceDueDate)}`, selected.balanceDue],
       ["Open invoices", totals.invoiceOpen, `${totals.invoiceCount} invoices`],
       ["Open credits & payments", totals.creditOpen, `${totals.creditCount} credits`],
-      ["Shipping charges (REA#)", shipping.amount, `${shipping.count} charges`],
+      ["Shipping charges (REA#)", shipping.amount, `${shipping.count} charges · ${shipping.tied} with a branch · ${shipping.states.confirmed} AHS + Marcone agree · ${shipping.review} to review`],
+      ["Delivery charges on parts invoices (Marcone)", delivery.amount, `${delivery.parts} parts invoices · ${delivery.found} of ${delivery.invoices} invoices checked on Marcone`],
+      ["Return labels (Marcone REAReturn on a PO #)", delivery.labels.amount, `${delivery.labels.count} labels — not delivery, not REA# charges`],
+      ["Sales tax on invoices (Marcone)", delivery.tax, `${delivery.found} of ${delivery.invoices} invoices checked on Marcone`],
       ...(selected.aged ? [[], [`Aged Summary by ${mdy(selected.agedAsOf)}`], ["30 Day", "60 Day", "90 Day", "120 Day", "120+ Days"], [selected.aged.d30, selected.aged.d60, selected.aged.d90, selected.aged.d120, selected.aged.d120plus]] : []),
     ];
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(summary), "Summary");
+    const crossCheckText = (l: StatementLine) => {
+      const k = statementLineKey(l);
+      const rc = raChecks.get(k);
+      if (rc) return RA_BRANCH_LABEL[rc.state];
+      const ic = invoiceChecks.get(k);
+      if (!ic) return "";
+      return ic.flags.length ? ic.flags.map((f) => f.text).join("; ") : ic.info ? (ic.info.found ? "Matches Marcone" : "Not found on Marcone") : "Not checked on Marcone";
+    };
     const sheet = (section: StatementSection) => {
-      const head = ["Date", "Document", "Description", "Type", "AHS Ticket", "Branch", "Due Date", section === "credit" ? "Credit Amt." : "Invoice Amt.", section === "credit" ? "Remaining Credit" : "Open", "Balance Due", "AHS part lines"];
+      const inv = section === "invoice";
+      const head = [
+        "Date", "Document", "Description", "Type", "AHS Ticket", "Branch", "Due Date", inv ? "Invoice Amt." : "Credit Amt.", inv ? "Open" : "Remaining Credit", "Balance Due", "AHS part lines",
+        ...(inv ? ["Delivery (Marcone)", "Return label (Marcone)", "Sales tax (Marcone)", "Marcone total", "Marcone PO #", "Ship method"] : []),
+        "Cross-check",
+      ];
       const body = lines
         .filter((l) => l.section === section)
         .map((l) => {
-          const m = matches.get(statementLineKey(l));
-          return [mdy(l.docDate), l.documentNo, l.description, STATEMENT_LINE_TYPE_LABEL[statementLineType(l)], m?.tickets.map((t) => t.ticketNo).join(", ") ?? "", branchOf(m), mdy(l.dueDate), l.amount, l.openAmount, l.balanceDue, m?.parts.map((p) => p.partNo).join(", ") ?? ""];
+          const k = statementLineKey(l);
+          const m = matches.get(k);
+          const info = invoiceChecks.get(k)?.info;
+          const found = info?.found ? info : null;
+          const label = !!invoiceChecks.get(k)?.returnLabel;
+          return [
+            mdy(l.docDate), l.documentNo, l.description, LINE_KIND_LABEL[kindOf(l)], m?.tickets.map((t) => t.ticketNo).join(", ") ?? "", lineBranch(l), mdy(l.dueDate), l.amount, l.openAmount, l.balanceDue, m?.parts.map((p) => p.partNo).join(", ") ?? "",
+            ...(inv ? [label ? "" : found?.deliveryCharge ?? "", label ? found?.deliveryCharge ?? "" : "", found?.salesTax ?? "", found?.totalCharge ?? "", found?.poNumber ?? "", found?.shippingMethod ?? ""] : []),
+            crossCheckText(l),
+          ];
         });
       const ws = XLSX.utils.aoa_to_sheet([head, ...body]);
-      ws["!cols"] = [10, 11, 22, 14, 16, 14, 10, 12, 14, 12, 24].map((wch) => ({ wch }));
+      ws["!cols"] = [10, 11, 22, 14, 16, 14, 10, 12, 14, 12, 24, ...(inv ? [12, 12, 12, 12, 22, 12] : []), 30].map((wch) => ({ wch }));
       return ws;
     };
     XLSX.utils.book_append_sheet(wb, sheet("credit"), "Open Credits & Payments");
     XLSX.utils.book_append_sheet(wb, sheet("invoice"), "Open Invoices");
     XLSX.utils.book_append_sheet(
       wb,
-      XLSX.utils.aoa_to_sheet([["Branch", "Invoices", "Open", "Balance Due", "Shipping charges (REA#)", "Credits", "Credit Amt."], ...byBranch.map((b) => [b.branch, b.invoices, round2(b.invoiceAmt), round2(b.balanceDue), round2(b.shipping), b.credits, round2(b.creditAmt)])]),
+      XLSX.utils.aoa_to_sheet([
+        ["Branch", "Invoices", "Open", "Balance Due", "Shipping charges (REA#)", "Delivery charges (Marcone)", "Return labels (Marcone)", "Credits", "Credit Amt."],
+        ...byBranch.map((b) => [b.branch, b.invoices, round2(b.invoiceAmt), round2(b.balanceDue), round2(b.shipping), b.deliveryCount ? b.delivery : "", b.labelCount ? b.labels : "", b.credits, round2(b.creditAmt)]),
+      ]),
       "By Branch",
     );
+    const raLines = lines.filter((l) => raChecks.has(statementLineKey(l)));
+    if (raLines.length) {
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.aoa_to_sheet([
+          ["Type", "Document", "RA #", "Amount", "Cross-check", "Branch counted", "AHS says", "Marcone says", "Original invoice(s)", "Returned part(s)", "How"],
+          ...raLines.map((l) => {
+            const rc = raChecks.get(statementLineKey(l))!;
+            return [
+              STATEMENT_LINE_TYPE_LABEL[statementLineType(l)], l.documentNo, rc.raNo, l.openAmount, RA_BRANCH_LABEL[rc.state], rc.branch,
+              rc.ahsBranches.join(", "), rc.marconeBranches.join(", "),
+              [...new Set(rc.ra?.items.map((i) => i.invoiceNo) ?? [])].join(", "),
+              [...new Set(rc.ra?.items.map((i) => i.partNo) ?? [])].join(", "),
+              rc.evidence.map((e) => `${e.source === "ahs" ? "AHS" : "Marcone"}: ${e.branch} — ${e.how}`).join(" | "),
+            ];
+          }),
+        ]),
+        "RA cross-check",
+      );
+    }
     if (partRows.length) {
       XLSX.utils.book_append_sheet(
         wb,
@@ -526,7 +925,7 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
                     <PackageX className="h-3.5 w-3.5" /> Not credited yet{partScope === "month" ? ` (${monthName})` : partScope === "statement" ? " (on this statement)" : ""}: {plural(notCreditedParts, "part")} · {money(notCreditedValue)}
                   </button>
                 )}
-                <button type="button" onClick={() => void exportXlsx()} disabled={!selected || linesFor !== selectedId} title="Download as Excel (Summary, Open Credits & Payments, Open Invoices, By Branch)" className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-slate-800/70 px-2.5 py-1 text-slate-200 hover:bg-slate-700 disabled:opacity-40">
+                <button type="button" onClick={() => void exportXlsx()} disabled={!selected || linesFor !== selectedId} title="Download as Excel (Summary, Open Credits & Payments, Open Invoices with Marcone delivery / tax, By Branch, RA cross-check)" className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-slate-800/70 px-2.5 py-1 text-slate-200 hover:bg-slate-700 disabled:opacity-40">
                   <Download className="h-3.5 w-3.5" /> Excel
                 </button>
                 <button type="button" onClick={() => void remove()} disabled={!selected} title="Delete this statement" className="rounded-md border border-white/15 bg-slate-800/70 p-1.5 text-rose-300 hover:bg-rose-500/20 disabled:opacity-40">
@@ -538,7 +937,7 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
             {selected && (
               <>
                 {/* The statement's header, as Marcone prints it */}
-                <div className="mb-3 grid grid-cols-2 gap-2 md:grid-cols-4 xl:grid-cols-8">
+                <div className="mb-3 grid grid-cols-2 gap-2 md:grid-cols-5 xl:grid-cols-9">
                   <Card label="Account" value={selected.accountNo} sub={selected.title || `${statementMonthLabel(selected.statementMonth)} CUSTOMER STATEMENT`} />
                   <Card label={`To be applied on ${mdy(selected.creditsApplyDate)}`} value={money(selected.creditsTotal)} sub={plural(selected.creditCount, "open credit")} tone="emerald" />
                   <Card label={`Balance due ${mdy(selected.balanceDueDate)}`} value={money(selected.balanceDue)} sub="open invoices less the credits" tone="amber" strong />
@@ -556,10 +955,22 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
                     sub={
                       branch
                         ? `${plural(shippingHere.count, "charge")} here · ${money(shipping.amount)} all branches`
-                        : `${plural(shipping.count, "charge")}${ahsReady ? ` · ${shipping.tied} tied to a branch` : ""} · pick a branch below to see its share`
+                        : `${plural(shipping.count, "charge")}${ahsReady ? ` · ${shipping.tied} with a branch (${shipping.states.confirmed} AHS + Marcone agree)${shipping.review ? ` · ${shipping.review} to review` : ""}` : ""}`
                     }
                     tone="amber"
-                    onClick={shipping.count ? () => { setTab("invoice"); setTypeFilter("shipping"); setAhsFilter(""); setBalanceOnly(false); setShowAll(false); } : undefined}
+                    onClick={shipping.count ? () => { setTab("invoice"); setTypeFilter("shipping"); setAhsFilter(""); setCheckFilter(""); setBalanceOnly(false); setShowAll(false); } : undefined}
+                  />
+                  <Card
+                    label={branch ? `Delivery charges · ${branch}` : "Delivery charges (parts invoices)"}
+                    value={delivery.found ? money(deliveryHere.amount) : "—"}
+                    sub={
+                      lookupsMissing
+                        ? "needs migration 0529"
+                        : delivery.invoices
+                          ? `${plural(deliveryHere.count, "parts invoice")}${branch ? " here" : ""} · ${delivery.found.toLocaleString()} of ${plural(delivery.invoices, "invoice")} checked on Marcone${delivery.found ? ` · tax ${money(delivery.tax)}` : ""}${labelsHere.count ? ` · return labels ${plural(labelsHere.count, "invoice")} ${money(labelsHere.amount)} not included` : ""}`
+                          : "no invoices on a PO"
+                    }
+                    tone="amber"
                   />
                   <Card
                     label="No ticket in AHS"
@@ -589,6 +1000,26 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
 
                 {ahsError && <p className="mb-2 text-xs text-amber-300">Couldn&apos;t check AHS tickets / parts: {ahsError}</p>}
 
+                <CrossCheckStrip
+                  missing={lookupsMissing}
+                  error={lookupsMissing ? null : lookupsError}
+                  loaded={lookupsFor === selectedId && ahsReady}
+                  shipping={shipping}
+                  delivery={delivery}
+                  toCheck={toCheck}
+                  running={mCheck}
+                  onRun={() => void runMarconeCheck()}
+                  onStop={() => { stopCheck.current = true; }}
+                  onFilter={(f, type) => {
+                    setCheckFilter(f);
+                    setTab("invoice");
+                    setTypeFilter(type);
+                    setAhsFilter("");
+                    setBalanceOnly(false);
+                    setShowAll(false);
+                  }}
+                />
+
                 <section className="rounded-xl border border-white/10 bg-white/5">
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
                     <div className="inline-flex overflow-hidden rounded-md border border-white/15 text-xs">
@@ -598,7 +1029,7 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
                         ["parts", `Part invoices${ahsReady ? ` (${partRows.length.toLocaleString()})` : ""}`],
                         ["branch", "By Branch"],
                       ] as const).map(([k, label]) => (
-                        <button key={k} type="button" onClick={() => { setTab(k); setShowAll(false); setTypeFilter(""); if (k !== "invoice") setBalanceOnly(false); }} className={`px-3 py-1.5 font-semibold ${tab === k ? "bg-blue-600 text-white" : "text-slate-300 hover:bg-white/5"}`}>
+                        <button key={k} type="button" onClick={() => { setTab(k); setShowAll(false); setTypeFilter(""); setCheckFilter(""); if (k !== "invoice") setBalanceOnly(false); }} className={`px-3 py-1.5 font-semibold ${tab === k ? "bg-blue-600 text-white" : "text-slate-300 hover:bg-white/5"}`}>
                           {label}
                         </button>
                       ))}
@@ -609,16 +1040,22 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
                           <option value="">All branches</option>
                           {branchOptions.map((b) => <option key={b} value={b}>{b}</option>)}
                         </select>
-                        <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value as StatementLineType | "")} aria-label="Type" className="rounded-md border border-white/15 bg-slate-950 px-2 py-1 text-white focus:outline-none focus:border-blue-500">
+                        <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value as LineKind | "")} aria-label="Type" className="rounded-md border border-white/15 bg-slate-950 px-2 py-1 text-white focus:outline-none focus:border-blue-500">
                           <option value="">All types</option>
-                          {(tab === "credit" ? (["return", "po-credit"] as const) : (["po-invoice", "shipping"] as const)).map((t) => (
-                            <option key={t} value={t}>{STATEMENT_LINE_TYPE_LABEL[t]}</option>
+                          {(tab === "credit" ? (["return", "po-credit"] as const) : (["po-invoice", "return-label", "shipping"] as const)).map((t) => (
+                            <option key={t} value={t}>{LINE_KIND_LABEL[t]}</option>
                           ))}
                         </select>
                         <select value={ahsFilter} onChange={(e) => setAhsFilter(e.target.value as AhsFilter)} aria-label="AHS" disabled={!ahsReady} className="rounded-md border border-white/15 bg-slate-950 px-2 py-1 text-white focus:outline-none focus:border-blue-500 disabled:opacity-50">
                           <option value="">All lines</option>
                           <option value="no-ticket">No ticket in AHS</option>
                           <option value="no-part">{tab === "credit" ? "Credit # not on an AHS part" : "Invoice # not on an AHS part"}</option>
+                        </select>
+                        <select value={checkFilter} onChange={(e) => setCheckFilter(e.target.value as CheckFilter)} aria-label="Cross-check" title="AHS ↔ Marcone cross-check" disabled={!ahsReady} className="rounded-md border border-white/15 bg-slate-950 px-2 py-1 text-white focus:outline-none focus:border-blue-500 disabled:opacity-50">
+                          <option value="">Any cross-check</option>
+                          {(tab === "credit" ? (["ra-confirmed", "ra-one-side", "ra-review", "ra-unchecked"] as const) : (["ra-confirmed", "ra-one-side", "ra-review", "ra-unchecked", "inv-flagged", "inv-unchecked"] as const)).map((f) => (
+                            <option key={f} value={f}>{CHECK_FILTER_LABEL[f]}</option>
+                          ))}
                         </select>
                         {tab === "invoice" && (
                           <label className="inline-flex items-center gap-1.5 text-slate-300">
@@ -658,6 +1095,8 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
                             <th className="px-3 py-2 text-right font-semibold">Open</th>
                             <th className="px-3 py-2 text-right font-semibold">Balance Due</th>
                             <th className="px-3 py-2 text-right font-semibold" title="REA# shipping charges for returned parts">Shipping</th>
+                            <th className="px-3 py-2 text-right font-semibold" title="Delivery charges on the branch's parts invoices, from Marcone's invoice lookups (Check with Marcone)">Delivery</th>
+                            <th className="px-3 py-2 text-right font-semibold" title="Return labels: invoices on the branch's PO #s whose only line is Marcone's REAReturn (Check with Marcone) — kept apart from delivery and from REA# charges">Return labels</th>
                             <th className="px-3 py-2 text-right font-semibold">Credits</th>
                             <th className="px-3 py-2 text-right font-semibold">Credit Amt.</th>
                           </tr>
@@ -670,6 +1109,8 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
                               <td className="px-3 py-1.5 text-right tabular-nums">{b.invoices ? money(b.invoiceAmt) : ""}</td>
                               <td className={`px-3 py-1.5 text-right tabular-nums ${round2(b.balanceDue) ? "text-amber-300" : "text-slate-500"}`}>{b.invoices ? money(b.balanceDue) : ""}</td>
                               <td className="px-3 py-1.5 text-right tabular-nums text-amber-200" title={b.shippingCount ? plural(b.shippingCount, "shipping charge") : undefined}>{b.shippingCount ? money(b.shipping) : ""}</td>
+                              <td className="px-3 py-1.5 text-right tabular-nums text-amber-200" title={b.deliveryCount ? `${plural(b.deliveryCount, "invoice")} checked on Marcone` : undefined}>{b.deliveryCount ? money(b.delivery) : ""}</td>
+                              <td className="px-3 py-1.5 text-right tabular-nums text-violet-200" title={b.labelCount ? plural(b.labelCount, "return label") : undefined}>{b.labelCount ? money(b.labels) : ""}</td>
                               <td className="px-3 py-1.5 text-right tabular-nums">{b.credits || ""}</td>
                               <td className="px-3 py-1.5 text-right tabular-nums text-emerald-300">{b.credits ? money(b.creditAmt) : ""}</td>
                             </tr>
@@ -680,13 +1121,15 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
                             <td className="px-3 py-1.5 text-right tabular-nums">{money(totals.invoiceOpen)}</td>
                             <td className="px-3 py-1.5 text-right tabular-nums text-amber-300">{money(totals.balanceDue)}</td>
                             <td className="px-3 py-1.5 text-right tabular-nums text-amber-200">{money(shipping.amount)}</td>
+                            <td className="px-3 py-1.5 text-right tabular-nums text-amber-200" title={`${delivery.found.toLocaleString()} of ${plural(delivery.invoices, "invoice")} checked on Marcone`}>{delivery.found ? money(delivery.amount) : ""}</td>
+                            <td className="px-3 py-1.5 text-right tabular-nums text-violet-200" title={plural(delivery.labels.count, "return label")}>{delivery.labels.count ? money(delivery.labels.amount) : ""}</td>
                             <td className="px-3 py-1.5 text-right tabular-nums">{totals.creditCount.toLocaleString()}</td>
                             <td className="px-3 py-1.5 text-right tabular-nums text-emerald-300">{money(totals.creditOpen)}</td>
                           </tr>
                         </tbody>
                       </table>
                       <p className="border-t border-white/10 px-3 py-1.5 text-[11px] text-slate-400">
-                        Branch is the AHS ticket&apos;s branch, else the branch code on the PO # ({NO_BRANCH}: RA credits and lines with neither). Shipping = REA# charges; one gets a branch when its RA # is on an AHS part or on a returned-part credit tied to a ticket. Click a branch to see its lines.
+                        Branch is the AHS ticket&apos;s branch, else the branch code on the PO #. REA# shipping charges and RA credits take their RA&apos;s branch only when AHS and Marcone name one branch between them (AHS: the part with the RA #, the part on the original invoice, the part with the credit memo; Marcone: the original invoice&apos;s PO #) — lines where they disagree, or nothing names one, stay in {NO_BRANCH}. Delivery = Marcone&apos;s delivery charge on the branch&apos;s parts invoices; Return labels = invoices on its PO #s whose only line is Marcone&apos;s REAReturn (both from Check with Marcone). Click a branch to see its lines.
                       </p>
                     </div>
                   ) : (
@@ -702,6 +1145,7 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
                             {th("branch", "Branch")}
                             {th("dueDate", "Due Date")}
                             {th("amount", tab === "credit" ? "Credit Amt." : "Invoice Amt.", true)}
+                            {tab === "invoice" && th("delivery", "Delivery", true)}
                             <th className="px-2 py-2 text-right font-semibold text-slate-400 whitespace-nowrap">{tab === "credit" ? "Remaining Credit" : "Open"}</th>
                             {th("balanceDue", "Balance Due", true)}
                             <th className="px-2 py-2 text-left font-semibold text-slate-400 whitespace-nowrap">AHS part lines</th>
@@ -710,21 +1154,31 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
                         <tbody>
                           {shown.length === 0 ? (
                             <tr>
-                              <td colSpan={11} className="px-4 py-10 text-center text-slate-400">No lines match these filters.</td>
+                              <td colSpan={tab === "invoice" ? 12 : 11} className="px-4 py-10 text-center text-slate-400">No lines match these filters.</td>
                             </tr>
                           ) : (
                             visibleRows.map((l, i) => {
-                              const m = matches.get(statementLineKey(l));
+                              const k = statementLineKey(l);
+                              const m = matches.get(k);
+                              const rc = raChecks.get(k);
+                              const ic = invoiceChecks.get(k);
                               return (
-                                <tr key={statementLineKey(l)} className={`border-b border-white/5 hover:bg-white/5 ${i % 2 ? "bg-white/[0.02]" : ""}`}>
+                                <tr key={k} className={`border-b border-white/5 hover:bg-white/5 ${i % 2 ? "bg-white/[0.02]" : ""}`}>
                                   <td className="px-2 py-1 tabular-nums text-slate-300">{mdy(l.docDate)}</td>
                                   <td className="px-2 py-1 font-mono text-slate-200">{l.documentNo}</td>
                                   <td className="px-2 py-1 font-mono text-slate-200">{l.description}</td>
-                                  <td className="px-2 py-1"><TypeChip type={statementLineType(l)} /></td>
+                                  <td className="px-2 py-1"><TypeChip type={kindOf(l)} /></td>
                                   <td className="px-2 py-1"><TicketCell line={l} match={m} ready={ahsReady} /></td>
-                                  <td className="px-2 py-1 text-slate-300">{branchOf(m)}</td>
+                                  <td className="px-2 py-1 text-slate-300">
+                                    {rc ? <RaBranchCell check={rc} /> : <InvoiceBranchCell branch={branchOf(m)} check={ic} />}
+                                  </td>
                                   <td className="px-2 py-1 tabular-nums text-slate-300">{mdy(l.dueDate)}</td>
                                   <td className={`px-2 py-1 text-right tabular-nums ${l.amount < 0 ? "text-emerald-300" : "text-slate-200"}`}>{money(l.amount)}</td>
+                                  {tab === "invoice" && (
+                                    <td className="px-2 py-1 text-right tabular-nums">
+                                      <DeliveryCell check={ic} />
+                                    </td>
+                                  )}
                                   <td className="px-2 py-1 text-right tabular-nums text-slate-300">{money(l.openAmount)}</td>
                                   <td className={`px-2 py-1 text-right tabular-nums ${round2(l.balanceDue) ? "font-semibold text-amber-300" : "text-slate-500"}`}>{money(l.balanceDue)}</td>
                                   <td className="px-2 py-1"><PartsCell match={m} ready={ahsReady} section={l.section} /></td>
@@ -740,6 +1194,7 @@ export function MarconeStatementPage({ mod }: { mod: ModuleDef; sub: SubModuleDe
                                 {shown.length === sectionLines.length ? "Total" : `Total of ${plural(shown.length, "line")} shown`}
                               </td>
                               <td className="px-2 py-1.5 text-right tabular-nums">{money(tab === "credit" ? shownTotals.credits : shownTotals.invoices)}</td>
+                              {tab === "invoice" && <td className="px-2 py-1.5 text-right tabular-nums text-amber-200" title="Delivery charges on the lines shown that were checked on Marcone">{shownDelivery ? money(shownDelivery) : ""}</td>}
                               <td className="px-2 py-1.5 text-right tabular-nums">{money(tab === "credit" ? shownTotals.creditOpen : shownTotals.invoiceOpen)}</td>
                               <td className="px-2 py-1.5 text-right tabular-nums text-amber-300">{money(shownTotals.balanceDue)}</td>
                               <td />
@@ -792,21 +1247,23 @@ function Card({ label, value, sub, tone, strong, onClick }: { label: string; val
   );
 }
 
-const TYPE_TONE: Record<StatementLineType, string> = {
+const TYPE_TONE: Record<LineKind, string> = {
+  "return-label": "border-violet-400/30 bg-violet-500/10 text-violet-200",
   return: "border-emerald-400/30 bg-emerald-500/10 text-emerald-200",
   "po-credit": "border-sky-400/30 bg-sky-500/10 text-sky-200",
   shipping: "border-amber-400/30 bg-amber-500/10 text-amber-200",
   "po-invoice": "border-white/10 bg-white/5 text-slate-300",
 };
-const TYPE_TITLE: Record<StatementLineType, string> = {
+const TYPE_TITLE: Record<LineKind, string> = {
+  "return-label": "Return shipping label billed on our PO # — Marcone's invoice has one line, part REAReturn, and the label is its delivery charge. Kept apart from delivery and from REA# charges.",
   return: "Credit for a returned part — the Description is Marcone's RA # (Return Authorization)",
   "po-credit": "Credit with our PO # as the Description",
   shipping: "Shipping charge for a returned part (REA# + the RA #)",
   "po-invoice": "Invoice with our PO # as the Description",
 };
 
-function TypeChip({ type }: { type: StatementLineType }) {
-  return <span className={`whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[10px] ${TYPE_TONE[type]}`} title={TYPE_TITLE[type]}>{STATEMENT_LINE_TYPE_LABEL[type]}</span>;
+function TypeChip({ type }: { type: LineKind }) {
+  return <span className={`whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[10px] ${TYPE_TONE[type]}`} title={TYPE_TITLE[type]}>{LINE_KIND_LABEL[type]}</span>;
 }
 
 function TicketCell({ line, match, ready }: { line: StatementLine; match: StatementLineMatch | undefined; ready: boolean }) {
@@ -841,6 +1298,181 @@ function PartsCell({ match, ready, section }: { match: StatementLineMatch | unde
       <CheckCircle2 className="h-3 w-3" />
       {ps.length === 1 ? ps[0].partNo : `${ps.length} parts`}
     </span>
+  );
+}
+
+/** An REA# charge / RA credit: the branch AHS and Marcone agree on (or both sides when they don't), and how it was found. */
+function RaBranchCell({ check }: { check: RaBranchCheck }) {
+  const ra = check.ra;
+  const title = [
+    `${RA_BRANCH_LABEL[check.state]} — RA ${check.raNo}`,
+    ra
+      ? ra.found
+        ? `Marcone RA entered ${mdy(ra.enteredDate)}${ra.status ? ` (${ra.status})` : ""}: ${ra.items.map((i) => `${i.partNo || "?"} from invoice ${i.invoiceNo || "?"}${i.reason ? ` — ${i.reason}` : ""}`).join("; ") || "no parts listed"}`
+        : "Marcone has no RA with this #"
+      : "Not checked on Marcone yet — use Check with Marcone",
+    ...check.evidence.map((e) => `${e.source === "ahs" ? "AHS" : "Marcone"}: ${e.branch} — ${e.how}`),
+    check.invoicesToLookUp.length ? `Still to look up on Marcone: invoice ${check.invoicesToLookUp.join(", ")}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  const both = [...new Set([...check.ahsBranches, ...check.marconeBranches])];
+  const label = check.branch || (check.state === "conflict" || check.state === "split" ? both.join(" / ") : "");
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1" title={title}>
+      {label && <span className={check.branch ? "" : "text-rose-200"}>{label}</span>}
+      <span className={`whitespace-nowrap rounded-full border px-1.5 py-px text-[10px] ${RA_STATE_TONE[check.state]}`}>{RA_STATE_SHORT[check.state]}</span>
+    </span>
+  );
+}
+
+/** An invoice's branch, with a warning when the AHS ticket's branch isn't the PO code's. */
+function InvoiceBranchCell({ branch, check }: { branch: string; check: InvoiceCrossCheck | undefined }) {
+  const flag = check?.flags.find((f) => f.kind === "branch");
+  return (
+    <span className="inline-flex items-center gap-1">
+      {branch}
+      {flag && (
+        <span title={flag.text} className="text-rose-300">
+          <AlertTriangle className="h-3 w-3" />
+        </span>
+      )}
+    </span>
+  );
+}
+
+/** Marcone's delivery charge for an invoice, with tax / total / PO in the tooltip and a warning when Marcone and the statement differ. */
+function DeliveryCell({ check }: { check: InvoiceCrossCheck | undefined }) {
+  if (!check) return null;
+  const info = check.info;
+  if (!info) return <span className="text-slate-600" title="Not checked on Marcone yet — use Check with Marcone">…</span>;
+  if (!info.found) return <span className="text-amber-300/80" title={`Marcone: ${info.error || "not found"}`}>n/a</span>;
+  if (check.returnLabel) {
+    return (
+      <span className="whitespace-nowrap text-violet-300/80" title={`Return label, not delivery — Marcone's only line is REAReturn; the ${money(info.deliveryCharge ?? 0)} is the label (${info.shippingMethod || "?"})`}>
+        label
+      </span>
+    );
+  }
+  const flags = check.flags.filter((f) => f.kind !== "branch");
+  const title = [
+    `Delivery ${money(info.deliveryCharge ?? 0)} · sales tax ${money(info.salesTax ?? 0)} · Marcone total ${info.totalCharge == null ? "?" : money(info.totalCharge)}`,
+    [info.shippingMethod, info.warehouse ? `from ${info.warehouse}` : ""].filter(Boolean).join(" "),
+    info.poNumber ? `PO ${info.poNumber}` : "",
+    info.shipToCity ? `Ship to ${info.shipToCity}${info.shipToState ? `, ${info.shipToState}` : ""}` : "",
+    ...flags.map((f) => `⚠ ${f.text}`),
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return (
+    <span className={`inline-flex items-center justify-end gap-1 ${flags.length ? "text-rose-300" : "text-amber-200"}`} title={title}>
+      {flags.length > 0 && <AlertTriangle className="h-3 w-3" />}
+      {money(info.deliveryCharge ?? 0)}
+    </span>
+  );
+}
+
+/**
+ * The AHS ↔ Marcone cross-check at a glance, and "Check with Marcone":
+ * looks this statement's RAs and invoices up on Marcone (read-only) and
+ * saves the answers for everyone (0529). Counts open the lines they count.
+ */
+function CrossCheckStrip({
+  missing,
+  error,
+  loaded,
+  shipping,
+  delivery,
+  toCheck,
+  running,
+  onRun,
+  onStop,
+  onFilter,
+}: {
+  missing: boolean;
+  error: string | null;
+  loaded: boolean;
+  shipping: { count: number; states: Record<RaBranchState, number>; review: number };
+  delivery: { invoices: number; found: number; checked: number; flagged: number; labels: { count: number; amount: number } };
+  toCheck: { ras: string[]; invoices: string[] };
+  running: { phase: "ras" | "invoices"; done: number; total: number; failed: number } | null;
+  onRun: () => void;
+  onStop: () => void;
+  onFilter: (f: CheckFilter, type: LineKind | "") => void;
+}) {
+  if (missing) {
+    return (
+      <div className="mb-3 rounded-xl border border-amber-400/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-100">
+        <AlertTriangle className="mr-1.5 inline h-3.5 w-3.5" />
+        The AHS ↔ Marcone cross-check needs migration <span className="font-mono">0529_marcone_statement_lookups.sql</span> — run it in the Supabase SQL Editor, then Refresh. The rest of the page works without it.
+      </div>
+    );
+  }
+  const s = shipping.states;
+  const chip = (n: number, label: string, tone: string, f: CheckFilter, type: LineKind | "", title: string) =>
+    n > 0 ? (
+      <button key={`${f}|${type}`} type="button" onClick={() => onFilter(f, type)} title={title} className={`rounded-full border px-2 py-0.5 hover:brightness-125 ${tone}`}>
+        {n.toLocaleString()} {label}
+      </button>
+    ) : null;
+  const left = toCheck.ras.length + toCheck.invoices.length;
+  const pct = running && running.total ? Math.round((running.done / running.total) * 100) : 0;
+  return (
+    <div className="mb-3 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-[11px]">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <ShieldCheck className="h-3.5 w-3.5 text-emerald-300" />
+        <span className="mr-1 font-semibold text-white">AHS ↔ Marcone</span>
+        {!loaded ? (
+          <span className="text-slate-400">checking what&apos;s saved…</span>
+        ) : (
+          <>
+            {shipping.count > 0 && <span className="text-slate-400">REA# charges:</span>}
+            {chip(s.confirmed, "agree", RA_STATE_TONE.confirmed, "ra-confirmed", "shipping", "AHS and Marcone name the same branch")}
+            {chip(s.ahs + s.marcone, "one side only", RA_STATE_TONE.ahs, "ra-one-side", "shipping", "Only AHS, or only Marcone, names a branch — counted under it")}
+            {chip(shipping.review, "to review", RA_STATE_TONE.conflict, "ra-review", "shipping", "AHS and Marcone name different branches, the RA's parts are from 2+ branches, or nothing names one — not counted under a branch")}
+            {chip(s.unchecked, "not checked", RA_STATE_TONE.unchecked, "ra-unchecked", "shipping", "Not looked up on Marcone yet")}
+            {delivery.invoices > 0 && <span className="ml-2 text-slate-400">Invoices:</span>}
+            {delivery.invoices > 0 && (
+              <span className="text-slate-300" title="Invoices on a PO looked up on Marcone (delivery charge, tax, total, PO #)">
+                {delivery.found.toLocaleString()} of {delivery.invoices.toLocaleString()} checked
+              </span>
+            )}
+            {chip(delivery.labels.count, `return labels ${money(delivery.labels.amount)}`, "border-violet-400/40 bg-violet-500/15 text-violet-200", "", "return-label", "Invoices on a PO # whose only line is Marcone's REAReturn — return shipping labels, kept apart from delivery and from REA# charges")}
+            {chip(delivery.flagged, "don't match", RA_STATE_TONE.conflict, "inv-flagged", "po-invoice", "Marcone's total or PO # isn't the statement's, or the AHS ticket's branch isn't the PO code's")}
+            {chip(delivery.invoices - delivery.checked, "not checked", RA_STATE_TONE.unchecked, "inv-unchecked", "po-invoice", "Not looked up on Marcone yet")}
+          </>
+        )}
+        <span className="ml-auto flex items-center gap-2">
+          {running ? (
+            <>
+              <span className="text-slate-300">
+                <Loader2 className="mr-1 inline h-3 w-3 animate-spin" />
+                {running.phase === "ras" ? "RAs" : "Invoices"} {running.done.toLocaleString()} / {running.total.toLocaleString()}
+                {running.failed ? <span className="text-orange-300"> · {running.failed} failed</span> : null}
+              </span>
+              <span className="h-1.5 w-28 overflow-hidden rounded-full bg-white/10">
+                <span className="block h-full bg-emerald-500" style={{ width: `${pct}%` }} />
+              </span>
+              <button type="button" onClick={onStop} className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-slate-800/70 px-2 py-0.5 text-slate-200 hover:bg-slate-700" title="Stop after the lookups already asked — what's done is saved">
+                <Square className="h-3 w-3" /> Stop
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={onRun}
+              disabled={!loaded || left === 0}
+              title="Look this statement's RAs and invoices up on Marcone (read-only) and save the answers for everyone. About a minute per 500 invoices."
+              className="inline-flex items-center gap-1.5 rounded-md border border-emerald-400/40 bg-emerald-600 px-2.5 py-1 font-semibold text-white hover:bg-emerald-500 disabled:border-white/15 disabled:bg-slate-800/70 disabled:text-slate-400"
+            >
+              <Search className="h-3 w-3" />
+              {left === 0 ? "Checked with Marcone" : `Check with Marcone (${[toCheck.ras.length ? plural(toCheck.ras.length, "RA") : "", toCheck.invoices.length ? plural(toCheck.invoices.length, "invoice") : ""].filter(Boolean).join(" · ")})`}
+            </button>
+          )}
+        </span>
+      </div>
+      {error && <p className="mt-1 text-amber-300">Couldn&apos;t read the saved Marcone answers: {error}</p>}
+    </div>
   );
 }
 
