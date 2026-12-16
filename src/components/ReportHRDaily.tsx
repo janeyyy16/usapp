@@ -43,7 +43,8 @@ import { normalizeRole, ROLE_LABELS, isJotformHrRole, getRoleDepartmentBreakdown
 import { useAllRoleOptions } from "@/lib/customRoles";
 import { getTrainingDates } from "@/lib/supabase/trainingDates";
 import { resolveTrainingRecord } from "@/lib/fieldStartDate";
-import { getCompanyUsers, getProfileEmployeeInfo, getEmployeeInfoByProfileIds, saveProfileEmployeeInfo, updateCompanyUser, getMyProfileId, getAccountCreatorsByEmail, getProfileCredentialsPreview, setTraineeAccessGranted, getUserStatusChanges, getSeparations, preloadSeparations, getTrainingEndDatesByProfileIds, recordAccountStatusChange, type AccountStatusChange, type EmployeeInfo, type ProfileRow, type Separation } from "@/lib/supabase/users";
+import { getCompanyUsers, getProfileEmployeeInfo, getEmployeeInfoByProfileIds, saveProfileEmployeeInfo, updateCompanyUser, getMyProfileId, getAccountCreatorsByEmail, getProfileCredentialsPreview, setTraineeAccessGranted, getUserStatusChanges, getSeparations, preloadSeparations, getTrainingEndDatesByProfileIds, recordAccountStatusChange, type AccountStatusChange, type EmployeeInfo, type ProfileRow, type Separation, type SealStatus } from "@/lib/supabase/users";
+import { TechBranchBoard, type BranchBoardPerson } from "@/components/TechBranchBoard";
 import { CorrectionManagerSignModal, CorrectionHrSignModal } from "@/components/CorrectionSignModals";
 import { PtoManagerSignModal, PtoHrSignModal } from "@/components/PtoSignModals";
 import { getOrCreateDmThread, sendMessage } from "@/lib/supabase/messaging";
@@ -435,6 +436,8 @@ interface Employee {
   traineeAccessGranted: boolean;
   /** profiles.tier_level (migration 0162) — same field Staff List's own "Tier Level" tab edits; Current Technicians' own column here just narrows the dropdown to Tier 1/2/3. */
   tierLevel: string | null;
+  /** profiles.seal_status (migration 0529) — Seal System Certified / Seal System Trainee / not seal. Current Technicians' Seal column. */
+  sealStatus: SealStatus;
   onboardingDocs: Record<string, boolean>;
   // Same off-day/required-shift fields Attendance Monitoring already uses
   // (profiles.off_days/required_check_in/required_check_out) — carried
@@ -718,6 +721,8 @@ const MASTER_LIST_DEACTIVATED_TAB = "__deactivated__";
  *  (FLASH_TECH_TIER_LEVELS, flashTechTrips.ts is the single source of
  *  truth) so the two stay in sync instead of drifting apart. */
 const CURRENT_TECH_TIER_LEVEL_OPTIONS = FLASH_TECH_TIER_LEVELS;
+/** Seal column / filter / export labels — profiles.seal_status (migration 0529). */
+const SEAL_STATUS_LABEL: Record<"certified" | "trainee" | "none", string> = { certified: "Seal", trainee: "Seal trainee", none: "—" };
 
 function canonicalDepartmentGroup(raw: string): string {
   const trimmed = raw.trim();
@@ -1700,6 +1705,9 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
   // (hr_candidates.training_end_date) when one matches, else their own
   // profiles.training_end_date.
   const [fieldStartSourceByProfileId, setFieldStartSourceByProfileId] = useState<Map<string, { candidateId: string | null; profileEnd: string | null }>>(new Map());
+  // Training start per profile (same HR training record as Field Start) —
+  // the By Branch board's "Trainee · day N".
+  const [trainingStartByProfileId, setTrainingStartByProfileId] = useState<Map<string, string | null>>(new Map());
 
   const loadEmployees = async () => {
     setEmployeesLoading(true);
@@ -1723,12 +1731,15 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
         const [ends, candidates] = await Promise.all([getTrainingEndDatesByProfileIds(ids), cid ? getTrainingDates(cid) : Promise.resolve([])]);
         const dates = new Map<string, string | null>();
         const sources = new Map<string, { candidateId: string | null; profileEnd: string | null }>();
+        const starts = new Map<string, string | null>();
         for (const p of profiles) {
           const profileEnd = ends.get(p.id) ?? null;
           const record = resolveTrainingRecord({ email: p.email ?? null, phone_number: p.phone_number ?? null, training_end_date: profileEnd }, candidates);
           dates.set(p.id, record?.training_end_date || profileEnd);
           sources.set(p.id, { candidateId: record?.id ?? null, profileEnd });
+          starts.set(p.id, record?.training_start_date ?? null);
         }
+        setTrainingStartByProfileId(starts);
         setFieldStartByProfileId(dates);
         setFieldStartSourceByProfileId(sources);
       })().catch((err) => console.error("Failed to load Field Start dates:", err));
@@ -1757,6 +1768,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
           employmentType: p.employment_type || "regular",
           traineeAccessGranted: p.trainee_access_granted === true,
           tierLevel: p.tier_level ?? null,
+          sealStatus: p.seal_status ?? null,
           onboardingDocs: info.onboardingDocs || {},
           offDays: p.off_days ?? [],
           requiredCheckIn: p.required_check_in || "",
@@ -17776,6 +17788,21 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
     }
   };
 
+  // Current Technicians' Seal column — profiles.seal_status (migration 0529).
+  const handleUpdateSealStatus = async (id: string, next: SealStatus) => {
+    const employee = employees.find((e) => e.id === id);
+    const prev = employee?.sealStatus ?? null;
+    if (prev === next) return;
+    setEmployees((list) => list.map((e) => (e.id === id ? { ...e, sealStatus: next } : e)));
+    try {
+      await updateCompanyUser(id, { sealStatus: next });
+      void logActivity({ action: "employee_status_changed", targetType: "employee", targetId: id, targetLabel: employee?.name, details: { sealStatus: next ?? "none", previous: prev ?? "none" } });
+    } catch (err) {
+      setEmployees((list) => list.map((e) => (e.id === id ? { ...e, sealStatus: prev } : e)));
+      setError(err instanceof Error ? err.message : "Failed to update seal status.");
+    }
+  };
+
   const handleCancelStatusChange = () => setConfirmDialog(null);
 
   // Master List's Department column dropdown (Unlisted/every other tab) —
@@ -18392,6 +18419,8 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
   // exist (not a hand-picked list), so a newly-typed department shows up
   // automatically next time someone opens this tab — no code change needed.
   const [masterListDept, setMasterListDept] = useState<string>("__all__");
+  // Current Technicians only: the usual table, or one box per branch (TechBranchBoard).
+  const [masterListTechView, setMasterListTechView] = useState<"table" | "branches">("table");
   const [masterListSearch, setMasterListSearch] = useState("");
   // Clicking a name on Master List pops up a quick-detail card instead of
   // navigating away — full stats are still one click further via the
@@ -18816,7 +18845,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
   const MASTER_LIST_COLUMN_FILTER_KEYS = [
     "status", "startDate", "fieldStart", "separationDate", "name", "phone", "address", "department", "position",
     "hoursOfWork", "totalWorkHours", "mealTime", "sickLeave", "vacationLeave",
-    "tierLevel", "employmentStatus", "warnings",
+    "tierLevel", "seal", "employmentStatus", "warnings",
   ] as const;
   type MasterListColumnFilterKey = (typeof MASTER_LIST_COLUMN_FILTER_KEYS)[number];
 
@@ -18847,6 +18876,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
       return p ? `${p.remaining}/${p.allowance}${p.pending > 0 ? ` (${p.pending} pending)` : ""}` : "";
     },
     tierLevel: (e) => e.tierLevel || "",
+    seal: (e) => SEAL_STATUS_LABEL[e.sealStatus ?? "none"],
     employmentStatus: (e) => (e.employmentType === "trainee" ? "Trainee" : "Regular"),
     warnings: (e) => String(approvedWarningCountByProfile.get(e.id) ?? 0),
   };
@@ -18899,7 +18929,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
       { header: "Meal Time (min)", get: (e) => (e.mealMinutes != null ? e.mealMinutes : "") },
       { header: "Sick Leave (remaining/allowance)", get: v.sickLeave },
       { header: "Vacation Leave (remaining/allowance)", get: v.vacationLeave },
-      ...(showTier ? [{ header: "Tier Level", get: v.tierLevel }] : []),
+      ...(showTier ? [{ header: "Tier Level", get: v.tierLevel }, { header: "Seal", get: v.seal }] : []),
       { header: "Employment Status", get: v.employmentStatus },
       { header: "Warnings", get: (e: Employee) => approvedWarningCountByProfile.get(e.id) ?? 0 },
     ];
@@ -21935,6 +21965,20 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
           {masterListFiltered.filter((e) => e.status === "active").length} active shown
           {masterListFiltered.some((e) => e.status !== "active") && <> · {masterListFiltered.filter((e) => e.status !== "active").length} not active (listed at the bottom)</>}
           {" "}· {employees.filter((e) => e.status === "active").length} active in total
+          {masterListDept === "Current Technicians" && (
+            <span className="float-right inline-flex rounded-md border border-white/10 overflow-hidden -my-0.5">
+              {(["table", "branches"] as const).map((v) => (
+                <button
+                  key={v}
+                  onClick={() => setMasterListTechView(v)}
+                  className={`px-2 py-0.5 text-[11px] font-semibold ${masterListTechView === v ? "bg-blue-500/25 text-blue-200" : "text-muted-foreground hover:text-foreground"}`}
+                  title={v === "branches" ? "One box per branch — headcount, tier, seal and trainee day at a glance" : "The full Master List table"}
+                >
+                  {v === "table" ? "Table" : "By Branch"}
+                </button>
+              ))}
+            </span>
+          )}
         </div>
 
         {(() => {
@@ -21946,7 +21990,25 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
           const showBranchColumn = masterListDept === "Parts Manager and Parts";
           const showTierColumn = masterListDept === "Current Technicians";
           const showAccessColumn = masterListDept === MASTER_LIST_TRAINEE_TAB;
-          const colCount = (showBranchColumn ? 16 : 15) + (showTierColumn ? 2 : 0) + (showAccessColumn ? 1 : 0);
+          const colCount = (showBranchColumn ? 16 : 15) + (showTierColumn ? 3 : 0) + (showAccessColumn ? 1 : 0);
+          if (showTierColumn && masterListTechView === "branches") {
+            const boardPeople: BranchBoardPerson[] = masterListFiltered
+              .filter((e) => e.status === "active")
+              .map((e) => {
+                const label = currentTechniciansLabel(e);
+                return {
+                  id: e.id,
+                  name: e.name,
+                  branch: e.branch,
+                  roleLabel: label && label !== "Technician" ? label : null,
+                  tierLevel: e.tierLevel,
+                  sealStatus: e.sealStatus,
+                  isTrainee: e.employmentType === "trainee",
+                  trainingStart: trainingStartByProfileId.get(e.id) || e.startDate || null,
+                };
+              });
+            return <TechBranchBoard people={boardPeople} today={todayISO()} />;
+          }
           return (
         <div className="overflow-x-auto">
           <table className="w-full text-[11px]">
@@ -21968,6 +22030,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
                 <th className="px-2 py-1.5 text-left text-[10px] text-muted-foreground uppercase" title="Sick Leave is its own allowance, separate from vacation — flat 5 days/year, available from day 1">Sick Leave{renderMasterListColFilter("sickLeave", "Sick Leave")}</th>
                 <th className="px-2 py-1.5 text-left text-[10px] text-muted-foreground uppercase" title="Remaining / Allowance">Vacation Leave{renderMasterListColFilter("vacationLeave", "Vacation Leave")}</th>
                 {showTierColumn && <th className="px-2 py-1.5 text-left text-[10px] text-muted-foreground uppercase" title="Editable — writes profiles.tier_level, same field Staff List's own Tier Level tab uses">Tier Level{renderMasterListColFilter("tierLevel", "Tier Level")}</th>}
+                {showTierColumn && <th className="px-2 py-1.5 text-left text-[10px] text-muted-foreground uppercase" title="Editable — writes profiles.seal_status: Seal System Certified or Seal System Trainee">Seal{renderMasterListColFilter("seal", "Seal")}</th>}
                 <th className="px-2 py-1.5 text-left text-[10px] text-muted-foreground uppercase">Employment Status{renderMasterListColFilter("employmentStatus", "Employment Status")}</th>
                 {showAccessColumn && <th className="px-2 py-1.5 text-left text-[10px] text-muted-foreground uppercase" title="Lets a trainee use their real role's full access while still showing as Trainee above">Access</th>}
                 <th className="px-2 py-1.5 text-left text-[10px] text-muted-foreground uppercase">Warnings{renderMasterListColFilter("warnings", "Warnings")}</th>
@@ -22304,6 +22367,19 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
                             {CURRENT_TECH_TIER_LEVEL_OPTIONS.map((t) => (
                               <option key={t} value={t}>{t}</option>
                             ))}
+                          </select>
+                        </td>
+                      )}
+                      {showTierColumn && (
+                        <td className="px-2 py-1">
+                          <select
+                            value={employee.sealStatus ?? ""}
+                            onChange={(e) => void handleUpdateSealStatus(employee.id, (e.target.value || null) as SealStatus)}
+                            className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border-0 ${employee.sealStatus === "certified" ? "bg-emerald-700 text-emerald-50" : employee.sealStatus === "trainee" ? "bg-amber-700 text-amber-50" : "bg-slate-700 text-slate-100"}`}
+                          >
+                            <option value="">—</option>
+                            <option value="certified">Seal</option>
+                            <option value="trainee">Seal trainee</option>
                           </select>
                         </td>
                       )}

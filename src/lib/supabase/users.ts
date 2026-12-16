@@ -40,6 +40,9 @@ export type UserRole =
   | "TRIAGE_USER" | "TRIAGE_MANAGER" | "TECHNICAL_DIRECTOR" | "TECHNICAL_ASSISTANT_DIRECTOR" | "CLAIMS_TEAM_LEADER"
   | "SENIOR_DIRECTOR" | "ASSISTANT_MANAGER" | "SALES_MANAGER" | "ACCOUNTING_MANAGER" | "HR_MANAGER";
 
+/** profiles.seal_status (migration 0529): Seal System Certified, Seal System Trainee, or not seal (null). */
+export type SealStatus = "certified" | "trainee" | null;
+
 export interface ProfileRow {
   id: string;
   firebase_uid: string;
@@ -78,6 +81,8 @@ export interface ProfileRow {
   tier_level: string | null;
   /** Free-text note shown on Staff List's per-branch tab. See migration 0162. */
   staff_note: string | null;
+  /** Sealed-system status — "certified", "trainee" (seal system trainee) or null. Its own field because seal doesn't follow tier_level one-to-one. Best-effort fetch; null if migration 0529 hasn't been run. */
+  seal_status: SealStatus;
   /** Heartbeat/activity presence — see migration 0163 and touchPresenceSeen/touchPresenceActive. */
   presence_seen_at: string | null;
   presence_active_at: string | null;
@@ -697,6 +702,26 @@ async function fetchCompanyUsersUncached(): Promise<ProfileRow[]> {
       for (const row of rows) {
         row.frozen = frozenById.get(row.id) === true;
       }
+    }
+  }
+
+  // Same best-effort pattern again — seal_status (migration 0529) is newer/optional too.
+  for (const row of rows) row.seal_status = null;
+  if (rows.length > 0) {
+    const ids = rows.map((r) => r.id);
+    const sealById = new Map<string, SealStatus>();
+    let sealError: string | null = null;
+    for (let i = 0; i < ids.length; i += 100) {
+      const { data, error } = await supabase.from("profiles").select("id, seal_status").in("id", ids.slice(i, i + 100));
+      if (error) { sealError = error.message; break; }
+      for (const r of (data ?? []) as any[]) {
+        if (r.seal_status === "certified" || r.seal_status === "trainee") sealById.set(r.id, r.seal_status);
+      }
+    }
+    if (sealError) {
+      console.error("getCompanyUsers (seal_status) error:", sealError);
+    } else {
+      for (const row of rows) row.seal_status = sealById.get(row.id) ?? null;
     }
   }
 
@@ -1522,6 +1547,8 @@ export async function updateCompanyUser(
     workPhone: string | null;
     tierLevel: string | null;
     staffNote: string | null;
+    /** Seal status — see migration 0529. */
+    sealStatus: SealStatus;
     workingHours: number | null;
     mealMinutes: number | null;
     emailReportLocation: string;
@@ -1564,6 +1591,7 @@ export async function updateCompanyUser(
   if (fields.workPhone !== undefined) payload.work_phone = fields.workPhone;
   if (fields.tierLevel !== undefined) payload.tier_level = fields.tierLevel;
   if (fields.staffNote !== undefined) payload.staff_note = fields.staffNote;
+  if (fields.sealStatus !== undefined) payload.seal_status = fields.sealStatus;
   if (fields.workingHours !== undefined) payload.working_hours = fields.workingHours;
   if (fields.mealMinutes !== undefined) payload.meal_minutes = fields.mealMinutes;
   if (fields.emailReportLocation !== undefined) payload.email_report_location = fields.emailReportLocation;
@@ -1588,6 +1616,9 @@ export async function updateCompanyUser(
     // constraint-name error.
     if (error.code === "23505" && fields.username !== undefined) {
       throw new Error(`"${fields.username}" is already taken by another user in this company.`);
+    }
+    if (fields.sealStatus !== undefined && /seal_status/i.test(error.message)) {
+      throw new Error("Seal status needs migration 0529 — run it in the Supabase SQL Editor first.");
     }
     throw new Error(error.message);
   }
