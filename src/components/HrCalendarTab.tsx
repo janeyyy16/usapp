@@ -203,7 +203,9 @@ export function HrCalendarTab({ employees, myProfileId, myDisplayName, readOnly 
   const [rangeTo, setRangeTo] = useState(defaultRange().to);
 
   const [search, setSearch] = useState("");
-  const [typeFilter, setTypeFilter] = useState<PlottedType | "all">("all");
+  // Empty = every type, same as Roles below.
+  const [typeFilter, setTypeFilter] = useState<Set<PlottedType>>(new Set());
+  const [typeDropdownOpen, setTypeDropdownOpen] = useState(false);
   const [roleFilter, setRoleFilter] = useState<Set<string>>(new Set());
   const [roleDropdownOpen, setRoleDropdownOpen] = useState(false);
 
@@ -330,7 +332,7 @@ export function HrCalendarTab({ employees, myProfileId, myDisplayName, readOnly 
     for (const r of requests) {
       if (r.status !== "approved" && r.status !== "pending") continue;
       if (!r.startDate || !r.endDate) continue;
-      if (typeFilter !== "all" && r.ptoType !== typeFilter) continue;
+      if (typeFilter.size > 0 && !typeFilter.has(r.ptoType)) continue;
       let byDate = map.get(r.profileId);
       if (!byDate) {
         byDate = new Map();
@@ -379,7 +381,7 @@ export function HrCalendarTab({ employees, myProfileId, myDisplayName, readOnly 
       // the rename are untouched in the database and still read correctly.
       const type: PlottedType | undefined = n.hrNote === "Absent" || n.hrNote === "Unnoticed" ? "absent" : HR_STATUS_TO_PTO_TYPE[n.hrNote];
       if (!type) continue;
-      if (typeFilter !== "all" && type !== typeFilter) continue;
+      if (typeFilter.size > 0 && !typeFilter.has(type)) continue;
       if (cellsByProfile.get(n.profileId)?.has(n.noteDate)) continue;
       let byDate = map.get(n.profileId);
       if (!byDate) {
@@ -493,6 +495,15 @@ export function HrCalendarTab({ employees, myProfileId, myDisplayName, readOnly 
     const set = new Set(employees.filter((e) => e.status === "active").map((e) => e.role));
     return [...set].sort((a, b) => (ROLE_LABELS[normalizeRole(a)] ?? a).localeCompare(ROLE_LABELS[normalizeRole(b)] ?? b));
   }, [employees]);
+
+  const toggleType = (type: PlottedType) => {
+    setTypeFilter((prev) => {
+      const next = new Set(prev);
+      if (next.has(type)) next.delete(type);
+      else next.add(type);
+      return next;
+    });
+  };
 
   const toggleRole = (role: string) => {
     setRoleFilter((prev) => {
@@ -841,22 +852,40 @@ export function HrCalendarTab({ employees, myProfileId, myDisplayName, readOnly 
           </div>
         </div>
 
-        <div className="flex flex-col gap-1">
+        <div className="flex flex-col gap-1 relative">
           <label className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide">Type</label>
-          <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value as PlottedType | "all")} className={`${inputCls} w-40`}>
-            <option value="all">All Types</option>
-            {PTO_TYPES.map((t) => (
-              <option key={t} value={t}>{PTO_TYPE_LABELS[t]}</option>
-            ))}
-            <option value="absent">Absent</option>
-          </select>
+          <button
+            type="button"
+            onClick={() => { setTypeDropdownOpen((o) => !o); setRoleDropdownOpen(false); }}
+            className="btn text-sm py-1.5 px-3 w-48 text-left flex items-center justify-between"
+          >
+            <span className="truncate">
+              {typeFilter.size === 0 ? "All Types" : typeFilter.size === 1 ? plottedTypeLabel([...typeFilter][0]) : `${typeFilter.size} types selected`}
+            </span>
+            <ChevronRight className={`h-3.5 w-3.5 shrink-0 transition-transform ${typeDropdownOpen ? "rotate-90" : ""}`} />
+          </button>
+          {typeDropdownOpen && (
+            <div className="absolute z-30 top-full mt-1 w-56 max-h-72 overflow-y-auto rounded-md border border-white/15 bg-slate-900 shadow-2xl p-1.5">
+              {typeFilter.size > 0 && (
+                <button type="button" onClick={() => setTypeFilter(new Set())} className="w-full text-left px-2 py-1 text-xs text-blue-300 hover:bg-white/10 rounded">
+                  Clear filter
+                </button>
+              )}
+              {([...PTO_TYPES, "absent"] as PlottedType[]).map((t) => (
+                <label key={t} className="flex items-center gap-2 px-2 py-1.5 text-sm hover:bg-white/10 rounded cursor-pointer">
+                  <input type="checkbox" checked={typeFilter.has(t)} onChange={() => toggleType(t)} className="h-3.5 w-3.5" />
+                  {plottedTypeLabel(t)}
+                </label>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-col gap-1 relative">
           <label className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide">Roles</label>
           <button
             type="button"
-            onClick={() => setRoleDropdownOpen((o) => !o)}
+            onClick={() => { setRoleDropdownOpen((o) => !o); setTypeDropdownOpen(false); }}
             className="btn text-sm py-1.5 px-3 w-48 text-left flex items-center justify-between"
           >
             <span>{roleFilter.size === 0 ? "All Roles" : `${roleFilter.size} role${roleFilter.size === 1 ? "" : "s"} selected`}</span>
@@ -879,10 +908,10 @@ export function HrCalendarTab({ employees, myProfileId, myDisplayName, readOnly 
           )}
         </div>
 
-        {(search || typeFilter !== "all" || roleFilter.size > 0) && (
+        {(search || typeFilter.size > 0 || roleFilter.size > 0) && (
           <button
             type="button"
-            onClick={() => { setSearch(""); setTypeFilter("all"); setRoleFilter(new Set()); }}
+            onClick={() => { setSearch(""); setTypeFilter(new Set()); setRoleFilter(new Set()); }}
             className="btn text-xs px-3 py-1.5 flex items-center gap-1"
           >
             <X className="h-3 w-3" /> Clear filters
@@ -937,7 +966,7 @@ export function HrCalendarTab({ employees, myProfileId, myDisplayName, readOnly 
       ) : error ? (
         <div className="p-4 text-sm text-red-300">{error}</div>
       ) : (
-        <div className="overflow-auto max-h-[calc(100vh-220px)]" onClick={() => roleDropdownOpen && setRoleDropdownOpen(false)}>
+        <div className="overflow-auto max-h-[calc(100vh-220px)]" onClick={() => { if (roleDropdownOpen) setRoleDropdownOpen(false); if (typeDropdownOpen) setTypeDropdownOpen(false); }}>
           <table className="border-collapse text-xs min-w-max">
             <thead>
               <tr>
