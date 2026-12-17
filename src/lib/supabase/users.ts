@@ -1372,7 +1372,7 @@ export async function recordAccountStatusChange(input: {
   reason?: string;
   /** "YYYY-MM-DD" the change took effect. */
   date?: string;
-  source: "user-management" | "master-list";
+  source: "user-management" | "master-list" | "training-list";
 }): Promise<void> {
   const { error } = await supabase.from("module_activity_log").insert({
     module: "user-management",

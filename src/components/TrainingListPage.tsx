@@ -57,6 +57,7 @@ import {
   getProfileEmployeeInfo,
   saveProfileEmployeeInfo,
   updateCompanyUser,
+  recordAccountStatusChange,
   type ProfileRow,
   type EmployeeInfo,
 } from "@/lib/supabase/users";
@@ -66,6 +67,8 @@ import { getServerNow } from "@/lib/serverTime";
 import { todayISO } from "@/lib/localDate";
 import { anyHeldRoleIn, isTechScopeSubject, isTechScopedViewer, normalizeRole, ROLE_LABELS } from "@/lib/roleLabels";
 import { useAuth } from "@/lib/auth";
+import { logActivity } from "@/lib/supabase/hrActivityLog";
+import { employmentStatusLabel, isSeparated, withEarlierNote, withQuitStopped } from "@/lib/employeeSeparation";
 
 /** Branch Manager picker — primary or secondary user type. */
 const BRANCH_MANAGER_PICK_ROLES = new Set(["BRANCH_MANAGER", "SENIOR_BRANCH_MANAGER"]);
@@ -806,6 +809,17 @@ function UnifiedBranchTable({
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [quitTarget, setQuitTarget] = useState<UnifiedRow | null>(null);
+  const { displayName } = useAuth();
+  // The account a Quit/Stopped row belongs to: a Master List trainee is one;
+  // a hiring record's is found by phone / email. None = nothing to turn off.
+  const quitAccount = useMemo(() => {
+    if (quitTarget?.masterList) return { id: quitTarget.masterList.profileId, name: quitTarget.name, wasActive: quitTarget.masterList.isActive };
+    if (quitTarget?.candidate) {
+      const p = findLinkedProfile(profiles, quitTarget.candidate.phone, quitTarget.candidate.email);
+      if (p) return { id: p.id, name: p.display_name || quitTarget.name, wasActive: p.is_active };
+    }
+    return null;
+  }, [quitTarget, profiles]);
 
   // Senior Manager / Branch Manager dropdown options — two different pools
   // depending on the row's own area, since Philippines' org chart doesn't
@@ -1101,49 +1115,62 @@ function UnifiedBranchTable({
       {quitTarget && (
         <QuitDialog
           name={quitTarget.name}
-          willDeactivateAccount={
-            !!quitTarget.masterList ||
-            (!!quitTarget.candidate && !!findLinkedProfile(profiles, quitTarget.candidate.phone, quitTarget.candidate.email))
-          }
+          accountId={quitAccount?.id ?? null}
           onClose={() => setQuitTarget(null)}
           onConfirm={async (dateLeft, reason) => {
+            const why = reason.trim();
             if (quitTarget.candidate) {
               await updateCandidateStatus(quitTarget.candidate.id, "withdrawn", dateLeft);
-              if (reason.trim()) await updateCandidateNotes(quitTarget.candidate.id, reason);
-              // Deactivate their real account too, if they have one — same
-              // phone match TraineeDailyPunches uses. A pure pipeline
-              // candidate with no profile yet has nothing to deactivate.
-              const linkedProfile = findLinkedProfile(profiles, quitTarget.candidate.phone, quitTarget.candidate.email);
-              if (linkedProfile) {
-                await updateCompanyUser(linkedProfile.id, { isActive: false });
-                // Master List's own Status column reads employee_info.
-                // employmentStatus first, is_active only as a fallback when
-                // that's unset — so is_active alone leaves Master List
-                // showing stale "Active" (see the same fix in
-                // ReportHRDaily.tsx's persistEmployeeStatus).
-                const info = (await getProfileEmployeeInfo(linkedProfile.id)) || {};
-                await saveProfileEmployeeInfo(linkedProfile.id, { ...info, employmentStatus: "inactive", employmentStatusDate: dateLeft, terminateDate: dateLeft });
-              }
-            } else if (quitTarget.masterList) {
-              // No "withdrawn status" concept on a real profile — records
-              // the same facts (when, why) onto the fields that ARE there:
-              // employee_info.terminateDate (paired with hireDate, same
-              // convention as training_end_date/hireDate above),
-              // employmentStatus (what Master List's Status column actually
-              // reads — see the note above), and staff_note. Also
-              // deactivates the account outright (is_active) — per the
-              // user's explicit call, quitting should deactivate
-              // automatically, not wait on a separate Master List edit.
-              await saveProfileEmployeeInfo(quitTarget.masterList.profileId, {
-                ...quitTarget.masterList.employeeInfo,
-                terminateDate: dateLeft,
-                employmentStatus: "inactive",
-                employmentStatusDate: dateLeft,
-              });
-              await updateCompanyUser(quitTarget.masterList.profileId, {
+              if (why) await updateCandidateNotes(quitTarget.candidate.id, withEarlierNote(why, quitTarget.candidate.notes));
+            }
+            // Their real account, if they have one (a hiring record's is found
+            // by phone / email, same as TraineeDailyPunches). A pure pipeline
+            // candidate with no account has nothing else to change.
+            // Master List's Status column reads employee_info.employmentStatus
+            // first (is_active alone would leave it showing "Active"), and
+            // Training List drops them once employee_info.terminateDate is set.
+            // Someone the Master List already shows as Terminated / Resigned /
+            // … keeps that status and its date (withQuitStopped) — Quit/Stopped
+            // only takes them off this list. Per the user's call, quitting
+            // turns the account off right away, not after a Master List edit.
+            let change: ReturnType<typeof withQuitStopped> | null = null;
+            if (quitAccount) {
+              const info = (await getProfileEmployeeInfo(quitAccount.id)) || {};
+              change = withQuitStopped(info, dateLeft);
+              await saveProfileEmployeeInfo(quitAccount.id, change.info);
+              await updateCompanyUser(quitAccount.id, {
                 isActive: false,
-                ...(reason.trim() ? { staffNote: reason.trim() } : {}),
+                // A Master List trainee has no hiring record — the reason goes in the staff note, after any earlier one.
+                ...(quitTarget.masterList && why ? { staffNote: withEarlierNote(why, quitTarget.masterList.staffNote) } : {}),
               });
+            }
+
+            // Who did it and when — this used to leave no trace (12/16/2026).
+            void logActivity({
+              action: "trainee_quit_stopped",
+              targetType: quitAccount ? "employee" : "candidate",
+              targetId: quitAccount?.id ?? quitTarget.candidate?.id,
+              targetLabel: quitTarget.name,
+              details: {
+                dateLeft,
+                ...(why ? { reason: why } : {}),
+                ...(change ? (change.keptStatus ? { keptStatus: change.keptStatus } : { from: change.previousStatus ?? "active", to: "inactive" }) : {}),
+                ...(quitAccount ? { accountTurnedOff: quitAccount.wasActive } : {}),
+              },
+            });
+            if (quitAccount && change && !change.keptStatus) {
+              // Same entry the Master List writes, so the person's status history and the Audit Log show it.
+              void logActivity({
+                action: "employee_status_changed",
+                targetType: "employee",
+                targetId: quitAccount.id,
+                targetLabel: quitAccount.name,
+                details: { from: change.previousStatus ?? "active", to: "inactive", status: "inactive", effectiveDate: dateLeft, source: "training-list" },
+              });
+            }
+            if (quitAccount?.wasActive) {
+              void recordAccountStatusChange({ profileId: quitAccount.id, label: quitAccount.name, action: "user_deactivated", byName: displayName || "HR", date: dateLeft, source: "training-list" })
+                .catch((err) => console.error("Failed to log the account deactivation:", err));
             }
             setQuitTarget(null);
             onChanged();
@@ -1278,13 +1305,13 @@ function TraineeDailyPunches({
  */
 function QuitDialog({
   name,
-  willDeactivateAccount,
+  accountId,
   onClose,
   onConfirm,
 }: {
   name: string;
-  /** Whether a linked employee account was found — if so, confirming also flips is_active false on it (same field Master List's own Status column reads). No account found (a pure pipeline candidate) means there's nothing to deactivate. */
-  willDeactivateAccount: boolean;
+  /** The linked employee account, if one was found — confirming also turns it off (is_active) and updates its Master List Status. Null (a pure pipeline candidate) means there's no account to change. */
+  accountId: string | null;
   onClose: () => void;
   onConfirm: (dateLeft: string, reason: string) => Promise<void>;
 }) {
@@ -1292,6 +1319,21 @@ function QuitDialog({
   const [reason, setReason] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Already Terminated / Resigned / … on the Master List? That status and its
+  // date stay (withQuitStopped) — say so before they confirm.
+  const [alreadyLeft, setAlreadyLeft] = useState<{ status: string; date: string | null } | null>(null);
+  useEffect(() => {
+    if (!accountId) return;
+    let live = true;
+    getProfileEmployeeInfo(accountId)
+      .then((info) => {
+        if (live && info && isSeparated(info.employmentStatus)) setAlreadyLeft({ status: employmentStatusLabel(info.employmentStatus), date: info.employmentStatusDate || null });
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [accountId]);
 
   const handleConfirm = async () => {
     setSaving(true);
@@ -1321,11 +1363,17 @@ function QuitDialog({
           </button>
         </div>
         <div className="px-5 py-4 space-y-3">
-          <p className="text-xs text-slate-400">
-            {willDeactivateAccount
-              ? "This will also deactivate their linked account (User Management / Master List)."
-              : "No linked employee account found yet — this only records their hiring pipeline status, nothing to deactivate."}
-          </p>
+          {alreadyLeft ? (
+            <p className="text-xs text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-md px-2.5 py-2">
+              Already {alreadyLeft.status} on the Master List{alreadyLeft.date ? ` since ${fmtDateShort(alreadyLeft.date)}` : ""}. That stays as it is — this only takes them off the Training List.
+            </p>
+          ) : (
+            <p className="text-xs text-slate-400">
+              {accountId
+                ? "This will also deactivate their linked account (User Management / Master List)."
+                : "No linked employee account found yet — this only records their hiring pipeline status, nothing to deactivate."}
+            </p>
+          )}
           <div>
             <label className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide block mb-1">Date Left</label>
             <input

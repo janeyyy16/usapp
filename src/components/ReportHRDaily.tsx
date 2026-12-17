@@ -262,6 +262,7 @@ import { CustomFormsPanel } from "./CustomFormsPanel";
 import * as XLSX from "xlsx";
 import { exportToCSV } from "@/lib/csvExport";
 import { todayISO, formatISODate } from "@/lib/localDate";
+import { withMasterListStatus, withSeparationDate } from "@/lib/employeeSeparation";
 
 // Formats a <input type="date"> value ("YYYY-MM-DD") as a long-form date
 // ("July 17, 2026") via the multi-arg Date constructor (new Date(y, m-1, d),
@@ -17638,17 +17639,12 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
     let accountUpdated = false;
     try {
       const info = (await getProfileEmployeeInfo(id)) || {};
-      await saveProfileEmployeeInfo(id, {
-        ...info,
-        employmentStatus: newStatus,
-        employmentStatusDate: effectiveDate,
-        // Reactivating clears a prior terminateDate (set by Terminated/
-        // Resigned here, or by Training List's own Quit/Stopped action on
-        // this same profile) — otherwise they'd come back Active but stay
-        // stuck in Training List's "Quit/Stopped" log, which filters on
-        // terminateDate being set, not on is_active.
-        terminateDate: newStatus === "active" ? undefined : info.terminateDate,
-      });
+      // Leaving (Inactive / Terminated / Resigned / Cancelled / Withdrawn)
+      // also stamps the Termination Date with the effective date — that's
+      // what takes a trainee off Training List, so nobody has to press
+      // Quit/Stopped afterwards. Reactivating clears it, otherwise they'd
+      // come back Active but stay in Training List's Quit/Stopped list.
+      await saveProfileEmployeeInfo(id, withMasterListStatus(info, newStatus, effectiveDate));
       await updateCompanyUser(id, { isActive: newStatus === "active" });
       accountUpdated = true;
       setEmployees((prev) => prev.map((e) => (e.id === id ? { ...e, status: newStatus, accountActive: newStatus === "active", terminationDate: newStatus === "active" ? e.terminationDate : effectiveDate } : e)));
@@ -17945,13 +17941,15 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
   // (see Employee.terminationDate = info.employmentStatusDate ||
   // info.terminateDate above). Editable here so it can be corrected to the
   // real separation date when HR updates the status days after the fact.
+  // For someone who has left, the Termination Date (Training List's
+  // date left) follows it.
   const handleUpdateSeparationDate = async (id: string, value: string) => {
     const employee = employees.find((e) => e.id === id);
     const prevValue = employee?.terminationDate ?? "";
     setEmployees((p) => p.map((e) => (e.id === id ? { ...e, terminationDate: value } : e)));
     try {
       const info = (await getProfileEmployeeInfo(id)) || {};
-      await saveProfileEmployeeInfo(id, { ...info, employmentStatusDate: value });
+      await saveProfileEmployeeInfo(id, withSeparationDate(info, value));
       void logActivity({ action: "employee_separation_date_changed", targetType: "employee", targetId: id, targetLabel: employee?.name, details: { from: prevValue, to: value } });
     } catch (err) {
       console.error("Failed to save separation date:", err);
