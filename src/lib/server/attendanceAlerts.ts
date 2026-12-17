@@ -64,7 +64,16 @@ import {
   timezoneForBranch,
   DEFAULT_ATTENDANCE_TIMEZONE,
   payGraceMinutesFor,
+  technicianTimeZone,
 } from "../attendanceGrace";
+import {
+  isTimeInNudgeRole,
+  timeInReminderDue,
+  timeInReminderBody,
+  TIME_IN_REMINDER_ALERT_TYPE,
+  TIME_IN_REMINDER_SENDER,
+  TIME_IN_REMINDER_LINK,
+} from "../timeInNudge";
 import { TECHNICIAN_PAY_ROLES, withIncludedRoles } from "../roleLabels";
 import { readEnv, fetchGmailConnection, refreshAccessToken, sendGmailMessage, fetchProfileByFirebaseUid } from "./gmailBridge";
 import { verifyFirebaseToken } from "./supabaseTokenBridge";
@@ -84,6 +93,8 @@ interface AlertSummary {
   notificationsSent: number;
   graceWarningsFired: number;
   graceWarningEmailsSent: number;
+  /** Time In reminders sent to Technicians / Tech Managers themselves (0534). */
+  timeInRemindersSent: number;
   errors: string[];
   /** Only populated when dryRun is true — the batches that would have been sent. */
   dryRunPreview?: Array<{ kind: NotificationKind; recipientId: string; employeeNames: string[] }>;
@@ -148,6 +159,8 @@ interface ServerProfile {
   required_check_in: string | null;
   required_check_out: string | null;
   off_days: number[] | null;
+  schedule_timezone?: string | null;
+  employment_type?: string | null;
 }
 
 type GraceWarningType = "grace_warning_clock_in" | "grace_warning_clock_out";
@@ -198,6 +211,7 @@ export async function runAttendanceAlertCheck(
     notificationsSent: 0,
     graceWarningsFired: 0,
     graceWarningEmailsSent: 0,
+    timeInRemindersSent: 0,
     errors: [],
     ...(opts.dryRun ? { dryRunPreview: [] } : {}),
   };
@@ -230,7 +244,7 @@ export async function runAttendanceAlertCheck(
 
   const [profilesRes, entriesRes, alertsRes, historyRes, membersRes, branchRolesRes, warningSubsRes] = await Promise.all([
     fetch(
-      `${supabaseUrl}/rest/v1/profiles?select=id,company_id,display_name,email,phone_number,employee_info,role,extra_roles,manager_name,assigned_branch,required_check_in,required_check_out,off_days&is_active=eq.true`,
+      `${supabaseUrl}/rest/v1/profiles?select=id,company_id,display_name,email,phone_number,employee_info,role,extra_roles,manager_name,assigned_branch,required_check_in,required_check_out,off_days,schedule_timezone,employment_type&is_active=eq.true`,
       { headers: sbHeaders }
     ),
     fetch(`${supabaseUrl}/rest/v1/timecard_entries?select=profile_id,check_in,check_out&work_date=eq.${dateISO}`, {
@@ -300,6 +314,18 @@ export async function runAttendanceAlertCheck(
   }
   const excusedToday = (p: ServerProfile) =>
     onLeave.has(p.id) || holidayCountries.has(`${p.company_id}|${p.assigned_branch === "Philippines" ? "PH" : "US"}`);
+
+  // Trainees punch into trainee_timecard_entries — the Time In reminders
+  // below read it too, so a trainee who clocked in isn't told they haven't.
+  // Best-effort: without it a trainee could get one reminder too many.
+  const traineeClockedIn = new Set<string>();
+  try {
+    const res = await fetch(`${supabaseUrl}/rest/v1/trainee_timecard_entries?select=profile_id,check_in&work_date=eq.${dateISO}`, { headers: sbHeaders });
+    if (res.ok) for (const t of (await res.json()) as { profile_id: string; check_in: string | null }[]) if ((t.check_in || "").trim()) traineeClockedIn.add(t.profile_id);
+  } catch {
+    // Best-effort.
+  }
+  const timeInReminders: Array<{ companyId: string; profileId: string; body: string }> = [];
 
   const notStartedYet = (p: ServerProfile) =>
     isBeforeAttendanceStart(
@@ -425,6 +451,35 @@ export async function runAttendanceAlertCheck(
     // On approved leave / a holiday and not working: nothing to be late for.
     if (!checkIn && excusedToday(p)) continue;
 
+    // ── Time In reminder to the technician themselves (0534): Technicians /
+    // Tech Managers, 5 minutes before their Time In and 5 minutes after it if
+    // they still haven't clocked in, once each per day. Their own clock
+    // (Master List time zone, else branch). Days off / leave / holidays / not
+    // started yet were skipped above. ──
+    if (isTimeInNudgeRole(p.role) && p.required_check_in && !checkIn && !traineeClockedIn.has(p.id)) {
+      const kind = timeInReminderDue(p.required_check_in, nowInTimezone(technicianTimeZone(p.schedule_timezone, p.assigned_branch)).hhmm);
+      const reminderType = kind ? TIME_IN_REMINDER_ALERT_TYPE[kind] : null;
+      if (kind && reminderType && !dedupSet.has(`${p.id}|${reminderType}`)) {
+        const reminder = { companyId: p.company_id, profileId: p.id, body: timeInReminderBody(kind, p.required_check_in) };
+        if (opts.dryRun) {
+          timeInReminders.push(reminder);
+        } else {
+          try {
+            const insertRes = await fetch(`${supabaseUrl}/rest/v1/attendance_alerts?on_conflict=profile_id,work_date,alert_type`, {
+              method: "POST",
+              headers: { ...sbHeaders, Prefer: "return=representation,resolution=ignore-duplicates" },
+              body: JSON.stringify({ company_id: p.company_id, profile_id: p.id, work_date: dateISO, alert_type: reminderType }),
+            });
+            const inserted: unknown[] = insertRes.ok ? await insertRes.json() : [];
+            // Not ok = 0534 not run yet (or a racing run already claimed it) — skip quietly.
+            if (insertRes.ok && inserted.length > 0) timeInReminders.push(reminder);
+          } catch (e) {
+            summary.errors.push(`${p.display_name || p.id} (Time In reminder): ${e instanceof Error ? e.message : String(e)}`);
+          }
+        }
+      }
+    }
+
     const nowHHMM = nowHHMMByTimezone.get(timezoneForBranch(p.assigned_branch))!;
     const country = p.assigned_branch === "Philippines" ? "PH" : "US";
     const graceMinutes = payGraceMinutesFor(country);
@@ -530,6 +585,32 @@ export async function runAttendanceAlertCheck(
   summary.graceWarningsFired = graceWarningsFired.length;
   summary.missingClockInFired = firedAlerts.filter((a) => a.kind === "missing_clock_in").length;
   summary.missingClockOutFired = firedAlerts.filter((a) => a.kind === "missing_clock_out").length;
+
+  // ── Time In reminders: one bell notification each, to the technician (a dry run only counts them) ──
+  if (opts.dryRun) {
+    summary.timeInRemindersSent = timeInReminders.length;
+  } else {
+    for (const r of timeInReminders) {
+      try {
+        const res = await fetch(`${supabaseUrl}/rest/v1/notifications`, {
+          method: "POST",
+          headers: sbHeaders,
+          body: JSON.stringify({
+            company_id: r.companyId,
+            recipient_id: r.profileId,
+            sender_id: null,
+            sender_name: TIME_IN_REMINDER_SENDER,
+            body: r.body,
+            link_to: TIME_IN_REMINDER_LINK,
+          }),
+        });
+        if (res.ok) summary.timeInRemindersSent++;
+        else summary.errors.push(`Time In reminder to ${r.profileId} failed: HTTP ${res.status}`);
+      } catch (e) {
+        summary.errors.push(`Time In reminder to ${r.profileId}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+  }
 
   const groups = groupFiredAlerts(firedAlerts);
 

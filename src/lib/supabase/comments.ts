@@ -5,6 +5,7 @@
  */
 
 import { supabase } from "./client";
+import { beforeTicketChange } from "@/lib/timeInNudge";
 
 export interface TicketComment {
   id: string;
@@ -64,6 +65,7 @@ export async function addTicketComment(
   authorName: string,
   authorRole: string
 ): Promise<TicketComment> {
+  await beforeTicketChange(); // Time In pop-up for a Technician / Tech Manager not clocked in (never blocks) — lib/timeInNudge.ts
   const ticketId = await getTicketId(ticketNo);
   if (!ticketId) throw new Error(`Ticket ${ticketNo} not found`);
   const { data, error } = await supabase

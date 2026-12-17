@@ -10,6 +10,7 @@
  */
 import { supabase } from "./client";
 import { getTicketId } from "./tickets";
+import { beforeTicketChange } from "@/lib/timeInNudge";
 
 export interface TicketRescheduleRow {
   id: string;
@@ -55,6 +56,7 @@ export async function createOrUpdateTicketReschedule(input: {
   profileId: string;
   createdByName: string | null;
 }): Promise<TicketRescheduleRow> {
+  await beforeTicketChange(); // Time In pop-up for a Technician / Tech Manager not clocked in (never blocks) — lib/timeInNudge.ts
   const ticketId = await getTicketId(input.ticketNo);
   if (!ticketId) throw new Error(`Ticket ${input.ticketNo} not found.`);
   const { data, error } = await supabase

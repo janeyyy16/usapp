@@ -1,4 +1,5 @@
 import { RejectReasonHost } from "@/components/RejectReasonHost";
+import { TimeInNudgeHost } from "@/components/TimeInNudgeHost";
 import { AccountingSignHost } from "@/components/AccountingSignHost";
 import { AppToaster } from "@/components/ui-kit/AppToaster";
 import "@/lib/promiseTryPolyfill";
@@ -193,6 +194,8 @@ function RootComponent() {
             {!hideChrome && <TraineeAttendanceReviewModal />}
             {/* Hire / keep training / let go — mobile too, where managers often are. */}
             {(!hideChrome || isMobilePage) && <TraineeDecisionPrompt />}
+            {/* "You haven't clocked in today" — Technicians / Tech Managers, first ticket change of a workday; never blocks (lib/timeInNudge.ts). Mobile too. */}
+            {(!hideChrome || isMobilePage) && <TimeInNudgeHost />}
             {!hideChrome && <PasswordChangeReminder />}
             {!hideChrome && <FrozenAccountModal />}
             {!hideChrome && <LateTicketCompletionModal />}

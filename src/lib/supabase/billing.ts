@@ -4,6 +4,7 @@
  */
 
 import { supabase } from "./client";
+import { beforeTicketChange } from "@/lib/timeInNudge";
 
 export interface TicketBilling {
   labor: number;
@@ -78,6 +79,7 @@ export async function getTicketBilling(ticketNo: string): Promise<TicketBilling 
 
 /** Insert or update the billing record for a ticket (upsert on ticket_id). */
 export async function saveTicketBilling(ticketNo: string, billing: TicketBilling): Promise<void> {
+  await beforeTicketChange(); // Time In pop-up for a Technician / Tech Manager not clocked in (never blocks) — lib/timeInNudge.ts
   const ticketId = await getTicketId(ticketNo);
   if (!ticketId) throw new Error(`Ticket ${ticketNo} not found`);
 

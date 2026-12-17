@@ -30,6 +30,7 @@
  * mobile ticket page's tab strip, which both assume that).
  */
 import { useEffect, useRef, useState } from "react";
+import { OPEN_TIME_CLOCK_EVENT } from "@/lib/timeInNudge";
 import { X, Clock3 } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "@/lib/auth";
@@ -63,6 +64,22 @@ function fmtTime(t: string): string {
 
 export function TimeClockButtons() {
   const { uid, ready } = useAuth();
+  // "Clock in now" on the Time In pop-up (TimeInNudgeHost) flashes the Time In button for a few seconds.
+  const [flashTimeIn, setFlashTimeIn] = useState(false);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onOpen = () => {
+      setFlashTimeIn(true);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      clearTimeout(timer);
+      timer = setTimeout(() => setFlashTimeIn(false), 6000);
+    };
+    window.addEventListener(OPEN_TIME_CLOCK_EVENT, onOpen);
+    return () => {
+      window.removeEventListener(OPEN_TIME_CLOCK_EVENT, onOpen);
+      clearTimeout(timer);
+    };
+  }, []);
   const [profileId, setProfileId] = useState<string | null>(null);
   const [requiredCheckIn, setRequiredCheckIn] = useState("");
   const [requiredCheckOut, setRequiredCheckOut] = useState("");
@@ -505,7 +522,7 @@ export function TimeClockButtons() {
           onClick={handleTimeIn}
           disabled={saving || locked || onApprovedPtoToday}
           title={onApprovedPtoToday ? "You have an approved PTO for today" : "Time In"}
-          className={`${btnClass} text-green-300 hover:bg-green-500/15 ${blockedDim}`}
+          className={`${btnClass} text-green-300 hover:bg-green-500/15 ${blockedDim} ${flashTimeIn ? "ring-2 ring-green-400 animate-pulse" : ""}`}
         >
           {onApprovedPtoToday ? "On PTO" : savingField === "checkIn" ? "Saving…" : "Time In"}
         </button>

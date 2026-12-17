@@ -177,6 +177,7 @@ import { AnnouncementBanner } from "@/components/AnnouncementBanner";
 import { FrozenAccountModal } from "@/components/FrozenAccountModal";
 import { TraineeAttendanceMobileModal } from "@/components/mobile/TraineeAttendanceMobileModal";
 import { TRAINEE_DECISION_OPEN_EVENT } from "@/lib/traineeDecision";
+import { OPEN_TIME_CLOCK_EVENT } from "@/lib/timeInNudge";
 import { MobileTicketAttendanceView } from "@/components/mobile/MobileTicketAttendanceView";
 import { MobileExpensesView } from "@/components/mobile/MobileExpensesView";
 import { AnnouncementsPage } from "@/components/AnnouncementsPage";
@@ -1509,10 +1510,18 @@ export function MobileTechApp() {
   // "accounting-dashboard" too. Old notifications linking to the now-removed
   // "disputes-inquiries" attendance-dispute view fall through as a no-op —
   // nothing left to open.
+  // "Clock in now" on the Time In pop-up (TimeInNudgeHost) opens Timecard.
+  useEffect(() => {
+    const onOpen = () => setView("timecard");
+    window.addEventListener(OPEN_TIME_CLOCK_EVENT, onOpen);
+    return () => window.removeEventListener(OPEN_TIME_CLOCK_EVENT, onOpen);
+  }, []);
   const handleNotificationLink = (linkTo: string) => {
     const lower = linkTo.toLowerCase();
     const coaching = parseDeptCoachingLink(linkTo);
     if (coaching) { setCoachingLink(coaching); setView("coachinglog"); return; }
+    // Time In reminders link to My Timecard.
+    if (lower === "/timecard" || lower.startsWith("/timecard?")) { setView("timecard"); return; }
     if (lower.includes("traineedecision")) { window.dispatchEvent(new Event(TRAINEE_DECISION_OPEN_EVENT)); return; }
     if (lower.includes("it-tickets") || lower.includes("itsupport")) { setView("itsupport"); return; }
     if (lower.includes("pto-management")) { setView("timeoff"); return; }

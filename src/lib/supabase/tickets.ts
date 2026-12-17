@@ -17,6 +17,7 @@ import { statusGroupOf, type Ticket } from "@/lib/ticketData";
 import { resolveTicketSource } from "@/lib/mfgSource";
 import { syncMileageForTicketDay } from "./mileage";
 import { bool, sanitizeLocation, buildServicePowerPayloads, parseScheduleDateForSql } from "@/lib/servicePowerPayloads";
+import { beforeTicketChange } from "@/lib/timeInNudge";
 export { buildServicePowerPayloads };
 
 // ---- helpers ---------------------------------------------------------------
@@ -761,6 +762,7 @@ export async function createTicket(input: Partial<Ticket>): Promise<Ticket> {
  * Update a ticket's status (the audit trigger records who/when automatically).
  */
 export async function updateTicketStatus(ticketNo: string, status: string): Promise<void> {
+  await beforeTicketChange(); // Time In pop-up for a Technician / Tech Manager not clocked in (never blocks) — lib/timeInNudge.ts
   const { error } = await supabase
     .from("tickets")
     .update({ status })
@@ -820,6 +822,7 @@ export async function setTicketSquaretradeUrl(ticketNo: string, url: string): Pr
  * by the caller via logTicketAuditEntry, not stored on this column.
  */
 export async function updateTicketMisdiagnosed(ticketNo: string, misdiagnosed: boolean): Promise<void> {
+  await beforeTicketChange(); // Time In pop-up for a Technician / Tech Manager not clocked in (never blocks) — lib/timeInNudge.ts
   const { error } = await supabase
     .from("tickets")
     .update({ misdiagnosed })
@@ -840,6 +843,7 @@ export async function updateTicketAssignment(
   ticketNo: string,
   fields: { technician?: string; scheduleDate?: string; timeSlot?: string; cxPreferredDate?: string }
 ): Promise<void> {
+  await beforeTicketChange(); // Time In pop-up for a Technician / Tech Manager not clocked in (never blocks) — lib/timeInNudge.ts
   const update: Record<string, unknown> = {};
   if (fields.technician !== undefined) update.technician = fields.technician;
   if (fields.scheduleDate !== undefined) update.schedule_date = fields.scheduleDate || null;
@@ -879,6 +883,7 @@ export async function setTicketOnsiteCheckIn(
   event: "arrived" | "done",
   at: string
 ): Promise<void> {
+  await beforeTicketChange(); // Time In pop-up for a Technician / Tech Manager not clocked in (never blocks) — lib/timeInNudge.ts
   if (event === "done") {
     const { data, error } = await supabase
       .from("tickets")
@@ -1021,6 +1026,7 @@ export async function updateTicketCustomer(
     markEdited?: boolean;
   } = { markEdited: true }
 ): Promise<void> {
+  await beforeTicketChange(); // Time In pop-up for a Technician / Tech Manager not clocked in (never blocks) — lib/timeInNudge.ts
   // Find the ticket + its current customer link.
   const { data: ticketRow, error: tErr } = await supabase
     .from("tickets")
@@ -1124,6 +1130,7 @@ export async function updateTicketFields(
     cancellationReason?: string;
   }
 ): Promise<void> {
+  await beforeTicketChange(); // Time In pop-up for a Technician / Tech Manager not clocked in (never blocks) — lib/timeInNudge.ts
   const payload: Record<string, unknown> = { updated_at: new Date().toISOString() };
   if (fields.problemDescription !== undefined) payload.problem_description = fields.problemDescription;
   if (fields.internalNote !== undefined) payload.internal_note = fields.internalNote;
@@ -1880,6 +1887,7 @@ export async function getTicketVisits(ticketNo: string): Promise<UIVisit[]> {
  * ticket's "latest" visit.
  */
 export async function addTicketVisit(ticketNo: string, visit: Partial<UIVisit>, opts: { pastRecordFromEr?: boolean } = {}): Promise<UIVisit> {
+  await beforeTicketChange(); // Time In pop-up for a Technician / Tech Manager not clocked in (never blocks) — lib/timeInNudge.ts
   const ticketId = await getTicketId(ticketNo);
   if (!ticketId) throw new Error(`Ticket ${ticketNo} not found`);
   const pastRecord = opts.pastRecordFromEr
@@ -1924,6 +1932,7 @@ export async function addTicketVisit(ticketNo: string, visit: Partial<UIVisit>, 
 
 /** Update an existing visit by its id. */
 export async function updateTicketVisit(visitId: string, visit: Partial<UIVisit>): Promise<void> {
+  await beforeTicketChange(); // Time In pop-up for a Technician / Tech Manager not clocked in (never blocks) — lib/timeInNudge.ts
   const { error } = await supabase
     .from("visits")
     .update({
@@ -1961,6 +1970,7 @@ export async function updateTicketVisit(visitId: string, visit: Partial<UIVisit>
 
 /** Delete a visit by id. */
 export async function deleteTicketVisit(visitId: string): Promise<void> {
+  await beforeTicketChange(); // Time In pop-up for a Technician / Tech Manager not clocked in (never blocks) — lib/timeInNudge.ts
   const { error } = await supabase.from("visits").delete().eq("id", visitId);
   if (error) {
     console.error("deleteTicketVisit error:", error.message);
@@ -2164,6 +2174,7 @@ export async function getTicketParts(ticketNo: string): Promise<UIPartRow[]> {
 
 /** Add a part to a ticket. company_id auto-stamped server-side. */
 export async function addTicketPart(ticketNo: string, part: Partial<UIPartRow>): Promise<UIPartRow> {
+  await beforeTicketChange(); // Time In pop-up for a Technician / Tech Manager not clocked in (never blocks) — lib/timeInNudge.ts
   const ticketId = await getTicketId(ticketNo);
   if (!ticketId) throw new Error(`Ticket ${ticketNo} not found`);
 
@@ -2186,6 +2197,7 @@ export async function addTicketPart(ticketNo: string, part: Partial<UIPartRow>):
 
 /** Update an existing part by id. */
 export async function updateTicketPart(partId: string, part: Partial<UIPartRow>): Promise<void> {
+  await beforeTicketChange(); // Time In pop-up for a Technician / Tech Manager not clocked in (never blocks) — lib/timeInNudge.ts
   let { error } = await supabase
     .from("parts")
     .update(partToColumns(part))
@@ -2216,6 +2228,7 @@ export async function setPartStatusWithNote(
   nextStatus: string,
   noteLine: string,
 ): Promise<"updated" | "changed" | "missing"> {
+  await beforeTicketChange(); // Time In pop-up for a Technician / Tech Manager not clocked in (never blocks) — lib/timeInNudge.ts
   const { data: row, error: readErr } = await supabase.from("parts").select("id, status, note").eq("id", partId).maybeSingle();
   if (readErr) throw new Error(readErr.message);
   if (!row) return "missing";
@@ -2231,6 +2244,7 @@ export async function setPartStatusWithNote(
 
 /** Delete a part by id. */
 export async function deleteTicketPart(partId: string): Promise<void> {
+  await beforeTicketChange(); // Time In pop-up for a Technician / Tech Manager not clocked in (never blocks) — lib/timeInNudge.ts
   const { error } = await supabase.from("parts").delete().eq("id", partId);
   if (error) {
     console.error("deleteTicketPart error:", error.message);
