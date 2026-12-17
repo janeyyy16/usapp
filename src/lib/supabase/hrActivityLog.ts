@@ -23,6 +23,8 @@ export const ACTIVITY_ACTION_LABELS: Record<string, string> = {
   onboarding_document_deleted: "Removed onboarding document",
   employee_status_changed: "Changed employee status",
   trainee_quit_stopped: "Marked Quit/Stopped (Training List)",
+  job_posting_site_added: "Added a job posting site",
+  job_posting_site_removed: "Removed a job posting site",
   employee_start_date_changed: "Changed start date",
   employee_branch_changed: "Changed branch",
   employee_phone_changed: "Changed phone number",

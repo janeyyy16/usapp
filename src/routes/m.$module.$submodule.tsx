@@ -171,6 +171,7 @@ const CsrRescheduleRequestsPage = lazy(() => import("@/components/CsrRescheduleR
 const CsrGhTracker = lazy(() => import("@/components/CsrGhTracker").then((m) => ({ default: m.CsrGhTracker })));
 const CsrLtpReport = lazy(() => import("@/components/CsrLtpReport").then((m) => ({ default: m.CsrLtpReport })));
 const CsrCoachingLogPage = lazy(() => import("@/components/CsrCoachingLogPage").then((m) => ({ default: m.CsrCoachingLogPage })));
+const StaffRequisitionPage = lazy(() => import("@/components/StaffRequisitions").then((m) => ({ default: m.StaffRequisitionPage })));
 const DeptCoachingLogPage = lazy(() => import("@/components/DeptCoachingLogPage").then((m) => ({ default: m.DeptCoachingLogPage })));
 const AccountingCoachingLogPage = lazy(() => import("@/components/AccountingCoachingLogPage").then((m) => ({ default: m.AccountingCoachingLogPage })));
 const TechDamagesPage = lazy(() => import("@/components/TechDamagesPage").then((m) => ({ default: m.TechDamagesPage })));
@@ -669,6 +670,8 @@ function SubModule() {
         ? <CsrLtpReport mod={mod} sub={sub} />
         : (sub as any).custom === "csr-coaching-log"
         ? <CsrCoachingLogPage mod={mod} sub={sub} />
+        : (sub as any).custom === "staff-requisition"
+        ? <StaffRequisitionPage mod={mod} sub={sub} />
         : (sub as any).custom === "accounting-coaching-log"
         ? <AccountingCoachingLogPage mod={mod} sub={sub} />
         : (sub as any).custom === "hr-coaching-log"

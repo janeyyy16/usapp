@@ -2,10 +2,13 @@
  * Recruitment Site tab (HR Dashboard) — a manually-kept mirror of HR's real
  * ZipRecruiter/Indeed job postings. See migration 0294. One row per
  * posting, no date scoping (an ongoing list, not a daily snapshot).
+ * Sites besides Zip Recruiter / Indeed: migration 0533 (hr_job_posting_sites).
  */
 import { supabase } from "./client";
+import { withBuiltInSites, type JobPostingSite } from "@/lib/jobPostingSites";
 
-export type HrJobPostingPlatform = "zip_recruiter" | "indeed";
+/** "zip_recruiter", "indeed", or the key of one of the company's own sites (jobPostingSites.ts). */
+export type HrJobPostingPlatform = string;
 export type HrJobPostingStatus = "open" | "paused" | "closed";
 
 export interface HrJobPosting {
@@ -53,14 +56,44 @@ export async function getHrJobPostings(): Promise<HrJobPosting[]> {
   return (data ?? []).map(fromRow);
 }
 
-export async function addHrJobPosting(platform: HrJobPostingPlatform): Promise<HrJobPosting> {
+/** A new posting on a site — blank ("New Job Posting") for Recruitment Site's Add Job Posting, or with a title / location from the Job Postings settings. */
+export async function addHrJobPosting(platform: HrJobPostingPlatform, init: { jobTitle?: string; location?: string } = {}): Promise<HrJobPosting> {
   const { data, error } = await supabase
     .from("hr_job_postings")
-    .insert({ platform })
+    .insert({
+      platform,
+      ...(init.jobTitle?.trim() ? { job_title: init.jobTitle.trim() } : {}),
+      ...(init.location?.trim() ? { location: init.location.trim() } : {}),
+    })
     .select(SELECT)
     .single();
   if (error) throw new Error(error.message);
   return fromRow(data);
+}
+
+const isMissingSitesTable = (error: { code?: string; message?: string } | null) =>
+  !!error && (error.code === "42P01" || error.code === "PGRST205" || /hr_job_posting_sites/.test(error.message ?? ""));
+
+/** Zip Recruiter + Indeed, then the company's own sites. `migrationMissing` = 0533 hasn't been run (only the two built-ins). */
+export async function getHrJobPostingSites(): Promise<{ sites: JobPostingSite[]; migrationMissing: boolean }> {
+  const { data, error } = await supabase.from("hr_job_posting_sites").select("id, key, label").order("created_at");
+  if (isMissingSitesTable(error)) return { sites: withBuiltInSites([]), migrationMissing: true };
+  if (error) throw new Error(error.message);
+  return { sites: withBuiltInSites((data ?? []).map((r: any) => ({ id: r.id, key: r.key, label: r.label, builtIn: false }))), migrationMissing: false };
+}
+
+export async function addHrJobPostingSite(label: string): Promise<JobPostingSite> {
+  const { data, error } = await supabase.from("hr_job_posting_sites").insert({ label: label.trim() }).select("id, key, label").single();
+  if (isMissingSitesTable(error)) throw new Error("Adding sites needs migration 0533 — run it in the Supabase SQL Editor first.");
+  if (error?.code === "23505") throw new Error(`${label.trim()} is already on the list.`);
+  if (error) throw new Error(error.message);
+  return { id: data.id, key: data.key, label: data.label, builtIn: false };
+}
+
+/** Refused by the database while the site still has job postings (0533). */
+export async function deleteHrJobPostingSite(id: string): Promise<void> {
+  const { error } = await supabase.from("hr_job_posting_sites").delete().eq("id", id);
+  if (error) throw new Error(error.message);
 }
 
 export type HrJobPostingFields = Partial<Pick<HrJobPosting,

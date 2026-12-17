@@ -5,7 +5,7 @@ import { createPortal } from "react-dom";
 import { Link, useSearch, useNavigate } from "@tanstack/react-router";
 import { isCompletedPaper, canViewCompletedPapers } from "@/lib/completedPapers";
 import { useSmartBack } from "@/hooks/useSmartBack";
-import { ChevronLeft, KeyRound, ShieldAlert, ChevronDown, ChevronUp, ChevronRight, Plus, Trash2, AlertTriangle, CheckCircle, XCircle, Paperclip, Users, Clock, UserCheck, UserX, UserMinus, UserPlus, Search, Bell, Download, Forward, History, FileText, ClipboardList, ClipboardCheck, Landmark, GripVertical, FileCheck, Link2, Copy, Calendar, Check, Pencil, Filter, Columns3, Mail, PenLine, X, ExternalLink, Loader2, Send, ShieldCheck, GraduationCap, LogOut, PhoneCall, Briefcase, Star, Route as RouteIcon, RefreshCw } from "lucide-react";
+import { Settings, ChevronLeft, KeyRound, ShieldAlert, ChevronDown, ChevronUp, ChevronRight, Plus, Trash2, AlertTriangle, CheckCircle, XCircle, Paperclip, Users, Clock, UserCheck, UserX, UserMinus, UserPlus, Search, Bell, Download, Forward, History, FileText, ClipboardList, ClipboardCheck, Landmark, GripVertical, FileCheck, Link2, Copy, Calendar, Check, Pencil, Filter, Columns3, Mail, PenLine, X, ExternalLink, Loader2, Send, ShieldCheck, GraduationCap, LogOut, PhoneCall, Briefcase, Star, Route as RouteIcon, RefreshCw } from "lucide-react";
 import { useSignaturePad } from "@/hooks/useSignaturePad";
 import { SignaturePadControls } from "@/components/SignaturePad";
 import { StickyHorizontalScrollbar } from "@/components/StickyHorizontalScrollbar";
@@ -17,11 +17,18 @@ import {
   addHrJobPosting,
   updateHrJobPosting,
   deleteHrJobPosting,
+  getHrJobPostingSites,
+  addHrJobPostingSite,
+  deleteHrJobPostingSite,
   type HrJobPosting,
   type HrJobPostingPlatform,
   type HrJobPostingStatus,
 } from "@/lib/supabase/hrJobPostings";
 import { getHrBranchPostingStatuses, setHrBranchPostingStatus } from "@/lib/supabase/hrBranchPostingStatus";
+import { BUILT_IN_JOB_POSTING_SITES, jobPostingSiteLabel, withBuiltInSites, type JobPostingSite } from "@/lib/jobPostingSites";
+import { JobPostingSettingsModal } from "@/components/JobPostingSettingsModal";
+import { StaffRequisitionsHrTab } from "@/components/StaffRequisitions";
+import { countWaitingStaffRequisitions } from "@/lib/supabase/staffRequisitions";
 import { getHiringGmailAccounts, sendHiringCredentialsEmail, type HiringGmailAccount } from "@/lib/supabase/gmailConnection";
 import { HiringGmailAccountsBar, HiringGmailFromSelect } from "@/components/HiringGmailAccounts";
 
@@ -379,10 +386,6 @@ const JOB_POSTING_STATUS_LABEL: Record<HrJobPostingStatus, string> = {
   open: "Open",
   paused: "Paused",
   closed: "Closed",
-};
-const JOB_POSTING_PLATFORM_LABEL: Record<HrJobPostingPlatform, string> = {
-  zip_recruiter: "Zip Recruiter",
-  indeed: "Indeed",
 };
 /** "John Smith" -> "John.Smith" — this company's Login Name convention, used to pre-fill Add User's Login Name field from a candidate's name. Middle names are dropped (first + last token only); a single-word name is used as-is. */
 function deriveLoginName(fullName: string): string {
@@ -1183,7 +1186,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
   // Reviews, the Approved log, the department trend chart, and the full
   // Employee Directory all on top of each other, forcing a long scroll to
   // reach anything below Hiring.
-  const [activeTab, setActiveTab] = useState<"hiring" | "recruitmentSite" | "warnings" | "masterList" | "leaders" | "jotform" | "jotformDocuments" | "customForms" | "onboarding" | "hiringReports" | "report" | "coe" | "warningForm" | "promotionForm" | "compensationUpdate" | "actionPlanForm" | "terminationForm" | "employeeRequestManager" | "w8ben" | "i9" | "wageAck" | "carIqAgreement" | "vehicleAgreement" | "vehicleUseAgreement" | "employeeConfidentiality" | "mealRestBreak" | "ptoAck" | "partsResponsibility" | "mileageFuel" | "locationConsent" | "damage" | "contractorData" | "contractorDataUs" | "directDeposit" | "substanceScreening" | "flashTechnicianTravel" | "contractorAddendum" | "combineForms" | "employerQueue" | "ndaForm" | "calendar" | "interviewCalendar" | "masterW2Agreement" | "newW4" | "masterW2OfficeAgreement" | "newW8ben" | "masterPhContractorAgreement" | "newI9" | "newDirectDeposit" | "newCombineForms" | "newOnboardingDocuments" | "newW9" | "newContractorAddendum" | "masterW2ExecutiveAgreement" | "confidentialityNonCompeteAgreement" | "ssnCard" | "driversLicense" | "validId" | "flashTech" | "staffFormChecklist" | "trainingList" | "clockInCodes" | "performanceBonusPolicy" | "ahsDirectDeposit" | "ahsValidId" | "ahsPhAgreement" | "ahsConfidentiality" | "ahsW2Office" | "mxContractorAgreement" | "usContractorAgreement" | "formInconsistencies" | "ahsPhAntiCloning">(paperworksOnly ? "combineForms" : "hiring");
+  const [activeTab, setActiveTab] = useState<"hiring" | "recruitmentSite" | "staffRequisitions" | "warnings" | "masterList" | "leaders" | "jotform" | "jotformDocuments" | "customForms" | "onboarding" | "hiringReports" | "report" | "coe" | "warningForm" | "promotionForm" | "compensationUpdate" | "actionPlanForm" | "terminationForm" | "employeeRequestManager" | "w8ben" | "i9" | "wageAck" | "carIqAgreement" | "vehicleAgreement" | "vehicleUseAgreement" | "employeeConfidentiality" | "mealRestBreak" | "ptoAck" | "partsResponsibility" | "mileageFuel" | "locationConsent" | "damage" | "contractorData" | "contractorDataUs" | "directDeposit" | "substanceScreening" | "flashTechnicianTravel" | "contractorAddendum" | "combineForms" | "employerQueue" | "ndaForm" | "calendar" | "interviewCalendar" | "masterW2Agreement" | "newW4" | "masterW2OfficeAgreement" | "newW8ben" | "masterPhContractorAgreement" | "newI9" | "newDirectDeposit" | "newCombineForms" | "newOnboardingDocuments" | "newW9" | "newContractorAddendum" | "masterW2ExecutiveAgreement" | "confidentialityNonCompeteAgreement" | "ssnCard" | "driversLicense" | "validId" | "flashTech" | "staffFormChecklist" | "trainingList" | "clockInCodes" | "performanceBonusPolicy" | "ahsDirectDeposit" | "ahsValidId" | "ahsPhAgreement" | "ahsConfidentiality" | "ahsW2Office" | "mxContractorAgreement" | "usContractorAgreement" | "formInconsistencies" | "ahsPhAntiCloning">(paperworksOnly ? "combineForms" : "hiring");
   // HR Paperworks → "AHS Forms PH": the Admin Hub Solutions versions of Direct
   // Deposit, Valid ID, the Master PH Contractor Agreement and the Master
   // Confidentiality agreement; "AHS Forms US" has the Master W-2 Office &
@@ -1231,7 +1234,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
   const [startDateFor, setStartDateFor] = useState<{ id: string; date: string } | null>(null);
   const hrSearchParams = (useSearch({ strict: false }) as { tab?: string; submissionId?: string; profileId?: string; docId?: string; viewCvCandidateId?: string }) ?? {};
   const initialHrSearchRef = useRef(hrSearchParams);
-  const VALID_HR_TABS = ["hiring", "warnings", "masterList", "leaders", "jotform", "jotformDocuments", "customForms", "onboarding", "hiringReports", "report", "coe", "warningForm", "promotionForm", "compensationUpdate", "actionPlanForm", "terminationForm", "employeeRequestManager", "w8ben", "i9", "newI9", "wageAck", "carIqAgreement", "vehicleAgreement", "vehicleUseAgreement", "employeeConfidentiality", "mealRestBreak", "ptoAck", "partsResponsibility", "mileageFuel", "locationConsent", "damage", "contractorData", "contractorDataUs", "directDeposit", "substanceScreening", "flashTechnicianTravel", "combineForms", "newCombineForms", "employerQueue", "ssnCard", "driversLicense", "validId", "flashTech", "staffFormChecklist", "trainingList", "clockInCodes", "ndaForm", "confidentialityNonCompeteAgreement", "performanceBonusPolicy", "ahsDirectDeposit", "ahsValidId", "ahsPhAgreement", "ahsConfidentiality", "ahsW2Office", "mxContractorAgreement", "usContractorAgreement", "formInconsistencies", "ahsPhAntiCloning"] as const;
+  const VALID_HR_TABS = ["hiring", "staffRequisitions", "warnings", "masterList", "leaders", "jotform", "jotformDocuments", "customForms", "onboarding", "hiringReports", "report", "coe", "warningForm", "promotionForm", "compensationUpdate", "actionPlanForm", "terminationForm", "employeeRequestManager", "w8ben", "i9", "newI9", "wageAck", "carIqAgreement", "vehicleAgreement", "vehicleUseAgreement", "employeeConfidentiality", "mealRestBreak", "ptoAck", "partsResponsibility", "mileageFuel", "locationConsent", "damage", "contractorData", "contractorDataUs", "directDeposit", "substanceScreening", "flashTechnicianTravel", "combineForms", "newCombineForms", "employerQueue", "ssnCard", "driversLicense", "validId", "flashTech", "staffFormChecklist", "trainingList", "clockInCodes", "ndaForm", "confidentialityNonCompeteAgreement", "performanceBonusPolicy", "ahsDirectDeposit", "ahsValidId", "ahsPhAgreement", "ahsConfidentiality", "ahsW2Office", "mxContractorAgreement", "usContractorAgreement", "formInconsistencies", "ahsPhAntiCloning"] as const;
   useEffect(() => {
     const tab = initialHrSearchRef.current.tab;
     if (tab && (VALID_HR_TABS as readonly string[]).includes(tab)) setActiveTab(tab as typeof activeTab);
@@ -2151,15 +2154,52 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
   // Clicking All/New/CVs on a posting's Candidates cell opens this — the
   // actual list of linked candidates in that bucket, not just the count.
   const [postingCandidatesModal, setPostingCandidatesModal] = useState<{ posting: HrJobPosting; bucket: "all" | "new" | "cvs" } | null>(null);
+  // Staff Requisitions waiting for HR's approval — the tab button's count
+  // (0 until migration 0535 is run). The tab itself refreshes it.
+  const [staffReqWaiting, setStaffReqWaiting] = useState(0);
+  useEffect(() => {
+    void countWaitingStaffRequisitions().then(setStaffReqWaiting).catch(() => {});
+  }, []);
+  // Sites the postings live on: Zip Recruiter, Indeed + any HR added
+  // (migration 0533) — Recruitment Site's tabs and the Job Posting
+  // dropdown's groups. Job Postings settings (gear) adds postings and sites.
+  const [jobPostingSites, setJobPostingSites] = useState<JobPostingSite[]>(() => withBuiltInSites([]));
+  const [jobPostingSitesMissing, setJobPostingSitesMissing] = useState(false);
+  const [jobPostingSettings, setJobPostingSettings] = useState<{ from: "candidate" | "recruitment"; initialSiteKey?: string } | null>(null);
   const loadJobPostings = async () => {
     setJobPostingsLoading(true);
     try {
-      setJobPostings(await getHrJobPostings());
+      const [postings, sites] = await Promise.all([getHrJobPostings(), getHrJobPostingSites().catch((err) => { console.error("Failed to load job posting sites:", err); return null; })]);
+      setJobPostings(postings);
+      if (sites) {
+        setJobPostingSites(sites.sites);
+        setJobPostingSitesMissing(sites.migrationMissing);
+      }
     } catch (err) {
       console.error("Failed to load job postings:", err);
     } finally {
       setJobPostingsLoading(false);
     }
+  };
+  const handleSettingsAddPosting = async (siteKey: string, jobTitle: string, location: string) => {
+    const created = await addHrJobPosting(siteKey, { jobTitle, location });
+    setJobPostings((prev) => [created, ...prev]);
+    // From Add Candidate, the new posting is picked for the candidate.
+    if (jobPostingSettings?.from === "candidate") setNewCandidate((prev) => ({ ...prev, jobPostingId: created.id }));
+    return created;
+  };
+  const handleSettingsAddSite = async (label: string) => {
+    const site = await addHrJobPostingSite(label);
+    setJobPostingSites((prev) => [...prev, site]);
+    void logActivity({ action: "job_posting_site_added", targetType: "job_posting_site", targetId: site.id ?? undefined, targetLabel: site.label });
+    return site;
+  };
+  const handleSettingsDeleteSite = async (site: JobPostingSite) => {
+    if (!site.id) return;
+    await deleteHrJobPostingSite(site.id);
+    setJobPostingSites((prev) => prev.filter((s) => s.key !== site.key));
+    if (recruitmentPlatform === site.key) setRecruitmentPlatform(BUILT_IN_JOB_POSTING_SITES[0].key);
+    void logActivity({ action: "job_posting_site_removed", targetType: "job_posting_site", targetId: site.id, targetLabel: site.label });
   };
   const loadBranchPostingStatus = async () => {
     setBranchStatusLoading(true);
@@ -2920,11 +2960,19 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
   // General Information's Branch Manager is typed — shown as the account it
   // points to ("Jerich Leonard Bolico" -> "Jerich Bolico") so the filter and
   // column agree with every other Manager column.
+  // A manager whose account is deactivated shows as blank (HR's call,
+  // 12/17/2026) — whether picked on the candidate or the branch's General
+  // Information Branch Manager — so it isn't shown, filtered on or pre-filled
+  // into Add User / emails. A typed name matching no account still shows,
+  // with its NOT FOUND tag.
   const managerPeople = useMemo(() => employees.map((e) => ({ display_name: e.name, is_active: e.accountActive !== false })), [employees]);
   const branchManagerNameForCandidate = (c: Candidate): string | null => {
-    if (c.branchManagerId && employeesById.get(c.branchManagerId)?.name) return employeesById.get(c.branchManagerId)!.name;
+    const picked = c.branchManagerId ? employeesById.get(c.branchManagerId) : undefined;
+    if (picked?.name) return picked.accountActive === false ? null : picked.name;
     const typed = c.branch ? branchManagerByBranch.get(c.branch) : undefined;
-    return typed ? resolveManager(typed, managerPeople).name || typed : null;
+    if (!typed) return null;
+    const resolved = resolveManager(typed, managerPeople);
+    return resolved.flag === "Deactivated" ? null : resolved.name || typed;
   };
   const assignedInterviewerNameForCandidate = (c: Candidate): string | null =>
     (c.assignedInterviewerId && employeesById.get(c.assignedInterviewerId)?.name) || null;
@@ -19523,6 +19571,15 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
         ] as const,
         columns: undefined,
       },
+      // Departments' requests for people (0535) — the count is how many wait for HR's approval.
+      {
+        group: "Staff Requisitions",
+        icon: ClipboardList,
+        tabs: [
+          { key: "staffRequisitions", label: "Staff Requisitions", count: staffReqWaiting, icon: ClipboardList },
+        ] as const,
+        columns: undefined,
+      },
       {
         group: "Calendar",
         icon: Calendar,
@@ -20337,15 +20394,29 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
               </select>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-3">
-              <select value={newCandidate.jobPostingId} onChange={(e) => setNewCandidate({ ...newCandidate, jobPostingId: e.target.value })} className="glass-input text-sm py-1.5 px-3 rounded-md" title="Link this candidate to a Recruitment Site job posting (optional)">
-                <option value="">Select Job Posting (optional)</option>
-                <optgroup label="Zip Recruiter">
-                  {jobPostings.filter((p) => p.platform === "zip_recruiter").map((p) => <option key={p.id} value={p.id}>{p.jobTitle} — Zip Recruiter</option>)}
-                </optgroup>
-                <optgroup label="Indeed">
-                  {jobPostings.filter((p) => p.platform === "indeed").map((p) => <option key={p.id} value={p.id}>{p.jobTitle} — Indeed</option>)}
-                </optgroup>
-              </select>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <select value={newCandidate.jobPostingId} onChange={(e) => setNewCandidate({ ...newCandidate, jobPostingId: e.target.value })} className="glass-input text-sm py-1.5 px-3 rounded-md flex-1 min-w-0" title="Link this candidate to a Recruitment Site job posting (optional)">
+                  <option value="">Select Job Posting (optional)</option>
+                  {/* One group per site (Zip Recruiter, Indeed + any HR added); empty sites are skipped. */}
+                  {jobPostingSites.map((s) => {
+                    const onSite = jobPostings.filter((p) => p.platform === s.key);
+                    return onSite.length === 0 ? null : (
+                      <optgroup key={s.key} label={s.label}>
+                        {onSite.map((p) => <option key={p.id} value={p.id}>{p.jobTitle} — {s.label}</option>)}
+                      </optgroup>
+                    );
+                  })}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setJobPostingSettings({ from: "candidate" })}
+                  className="btn shrink-0 p-1.5"
+                  title="Job Postings settings — add a job posting or a site (Facebook, LinkedIn …) to this list"
+                  aria-label="Job Postings settings"
+                >
+                  <Settings className="h-4 w-4" />
+                </button>
+              </div>
               <select value={newCandidate.source} onChange={(e) => setNewCandidate({ ...newCandidate, source: e.target.value })} className="glass-input text-sm py-1.5 px-3 rounded-md">
                 <option value="">Where was this applicant found?</option>
                 {CANDIDATE_SOURCE_OPTIONS.map((s) => <option key={s} value={s}>{s === "Other" ? "Other, please specify" : s}</option>)}
@@ -21301,20 +21372,51 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
       </div>
       )}
 
-      {/* ── Recruitment Site: manually-kept mirror of real ZipRecruiter/Indeed job postings ── */}
+      {/* Job Postings settings — from Add Candidate's Job Posting gear or Recruitment Site's Sites button */}
+      {jobPostingSettings && (
+        <JobPostingSettingsModal
+          sites={jobPostingSites}
+          sitesMigrationMissing={jobPostingSitesMissing}
+          postings={jobPostings}
+          initialSiteKey={jobPostingSettings.initialSiteKey}
+          addedPostingNote={jobPostingSettings.from === "candidate" ? "and picked for this candidate" : undefined}
+          onAddPosting={handleSettingsAddPosting}
+          onAddSite={handleSettingsAddSite}
+          onDeleteSite={handleSettingsDeleteSite}
+          onClose={() => setJobPostingSettings(null)}
+        />
+      )}
+
+      {/* ── Staff Requisitions: departments' requests for people (0535) ── */}
+      {activeTab === "staffRequisitions" && (
+        <div className="panel p-0 overflow-hidden mb-4">
+          <StaffRequisitionsHrTab onCountChange={setStaffReqWaiting} />
+        </div>
+      )}
+
+      {/* ── Recruitment Site: manually-kept mirror of real job postings (Zip Recruiter, Indeed + sites HR added, 0533) ── */}
       {activeTab === "recruitmentSite" && (
       <div className="panel p-0 overflow-hidden mb-4">
         <div className="px-4 py-4 border-b border-white/10 flex flex-wrap justify-between items-center gap-3">
           <div>
             <h2 className="font-semibold text-sm">Recruitment Site</h2>
-            <p className="text-[10px] text-muted-foreground mt-0.5">Mirrors what's live on your real ZipRecruiter/Indeed job postings, plus a Branch tab for tracking internal open-for-posting needs — type it in here so HR doesn't have to jump between sites.</p>
+            <p className="text-[10px] text-muted-foreground mt-0.5">Mirrors what's live on your real job postings ({jobPostingSites.map((s) => s.label).join(", ")}), plus a Branch tab for tracking internal open-for-posting needs — type it in here so HR doesn't have to jump between sites.</p>
           </div>
-          <div className="flex items-center gap-2">
-            <div className="flex rounded-md overflow-hidden border border-white/15 text-xs">
-              <button type="button" onClick={() => setRecruitmentPlatform("zip_recruiter")} className={`px-3 py-1.5 ${recruitmentPlatform === "zip_recruiter" ? "bg-blue-600 text-white" : "bg-transparent text-muted-foreground hover:text-foreground"}`}>Zip Recruiter</button>
-              <button type="button" onClick={() => setRecruitmentPlatform("indeed")} className={`px-3 py-1.5 border-l border-white/15 ${recruitmentPlatform === "indeed" ? "bg-blue-600 text-white" : "bg-transparent text-muted-foreground hover:text-foreground"}`}>Indeed</button>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap rounded-md overflow-hidden border border-white/15 text-xs">
+              {jobPostingSites.map((s, i) => (
+                <button key={s.key} type="button" onClick={() => setRecruitmentPlatform(s.key)} className={`px-3 py-1.5 ${i > 0 ? "border-l border-white/15" : ""} ${recruitmentPlatform === s.key ? "bg-blue-600 text-white" : "bg-transparent text-muted-foreground hover:text-foreground"}`}>{s.label}</button>
+              ))}
               <button type="button" onClick={() => setRecruitmentPlatform("branch")} className={`px-3 py-1.5 border-l border-white/15 ${recruitmentPlatform === "branch" ? "bg-blue-600 text-white" : "bg-transparent text-muted-foreground hover:text-foreground"}`} title="Track a branch that's open for posting, not tied to an external site">Branch</button>
             </div>
+            <button
+              type="button"
+              onClick={() => setJobPostingSettings({ from: "recruitment", initialSiteKey: recruitmentPlatform === "branch" ? undefined : recruitmentPlatform })}
+              className="btn text-sm px-3 py-1.5 flex items-center gap-2"
+              title="Add or remove job posting sites (Facebook, LinkedIn …)"
+            >
+              <Settings className="h-4 w-4" /> Sites
+            </button>
             {recruitmentPlatform !== "branch" && (
               <button onClick={() => void handleAddJobPosting()} className="btn text-sm px-3 py-1.5 flex items-center gap-2">
                 <Plus className="h-4 w-4" /> Add Job Posting
@@ -21380,7 +21482,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
               {jobPostingsLoading ? (
                 <tr><td colSpan={8} className="px-4 py-8 text-center text-muted-foreground text-sm">Loading…</td></tr>
               ) : jobPostings.filter((p) => p.platform === recruitmentPlatform).length === 0 ? (
-                <tr><td colSpan={8} className="px-4 py-8 text-center text-muted-foreground text-sm">No {JOB_POSTING_PLATFORM_LABEL[recruitmentPlatform]} job postings yet.</td></tr>
+                <tr><td colSpan={8} className="px-4 py-8 text-center text-muted-foreground text-sm">No {jobPostingSiteLabel(jobPostingSites, recruitmentPlatform)} job postings yet.</td></tr>
               ) : (
                 jobPostings.filter((p) => p.platform === recruitmentPlatform).map((posting) => {
                   const assignee = hrPersonnelOptions.find((m) => m.id === posting.assigneeId) || employees.find((e) => e.id === posting.assigneeId);

@@ -310,6 +310,15 @@ const csrMod: ModuleDef = {
       fields: [],
       seed: () => ({}),
     },
+    // Staff Requisition (migration 0535): this department asks HR for people — lib/staffRequisitions.ts.
+    {
+      slug: "staff-requisition",
+      title: "Staff Requisition",
+      description: "Ask HR for people for a position and branch, and follow it until they're hired.",
+      custom: "staff-requisition" as any,
+      fields: [],
+      seed: () => ({}),
+    },
   ],
 };
 
@@ -455,6 +464,15 @@ const accountingMod: ModuleDef = {
       title: "Employee Self-Service Portal",
       description: "View timecards and request time off.",
       custom: "employee-self-service" as any,
+      fields: [],
+      seed: () => ({}),
+    },
+    // Staff Requisition (migration 0535): this department asks HR for people — lib/staffRequisitions.ts.
+    {
+      slug: "staff-requisition",
+      title: "Staff Requisition",
+      description: "Ask HR for people for a position and branch, and follow it until they're hired.",
+      custom: "staff-requisition" as any,
       fields: [],
       seed: () => ({}),
     },
@@ -933,6 +951,15 @@ const partsMod: ModuleDef = {
       title: "Employee Self-Service Portal",
       description: "View timecards and request time off.",
       custom: "employee-self-service" as any,
+      fields: [],
+      seed: () => ({}),
+    },
+    // Staff Requisition (migration 0535): this department asks HR for people — lib/staffRequisitions.ts.
+    {
+      slug: "staff-requisition",
+      title: "Staff Requisition",
+      description: "Ask HR for people for a position and branch, and follow it until they're hired.",
+      custom: "staff-requisition" as any,
       fields: [],
       seed: () => ({}),
     },
@@ -1721,6 +1748,15 @@ const claimsMod: ModuleDef = {
       count: 0,
       seed: () => ({}),
     },
+    // Staff Requisition (migration 0535): this department asks HR for people — lib/staffRequisitions.ts.
+    {
+      slug: "staff-requisition",
+      title: "Staff Requisition",
+      description: "Ask HR for people for a position and branch, and follow it until they're hired.",
+      custom: "staff-requisition" as any,
+      fields: [],
+      seed: () => ({}),
+    },
   ],
 };
 
@@ -2210,6 +2246,15 @@ const branchTechMod: ModuleDef = {
       count: 0,
       seed: () => ({}),
     },
+    // Staff Requisition (migration 0535): this department asks HR for people — lib/staffRequisitions.ts.
+    {
+      slug: "staff-requisition",
+      title: "Staff Requisition",
+      description: "Ask HR for people for a position and branch, and follow it until they're hired.",
+      custom: "staff-requisition" as any,
+      fields: [],
+      seed: () => ({}),
+    },
   ],
 };
 
@@ -2298,6 +2343,15 @@ const triageMod: ModuleDef = {
       fields: [],
       seed: () => ({}),
     },
+    // Staff Requisition (migration 0535): this department asks HR for people — lib/staffRequisitions.ts.
+    {
+      slug: "staff-requisition",
+      title: "Staff Requisition",
+      description: "Ask HR for people for a position and branch, and follow it until they're hired.",
+      custom: "staff-requisition" as any,
+      fields: [],
+      seed: () => ({}),
+    },
   ],
 };
 
@@ -2381,6 +2435,15 @@ const bizOpsMod: ModuleDef = {
       title: "Employee Self-Service Portal",
       description: "View timecards and request time off.",
       custom: "employee-self-service" as any,
+      fields: [],
+      seed: () => ({}),
+    },
+    // Staff Requisition (migration 0535): this department asks HR for people — lib/staffRequisitions.ts.
+    {
+      slug: "staff-requisition",
+      title: "Staff Requisition",
+      description: "Ask HR for people for a position and branch, and follow it until they're hired.",
+      custom: "staff-requisition" as any,
       fields: [],
       seed: () => ({}),
     },

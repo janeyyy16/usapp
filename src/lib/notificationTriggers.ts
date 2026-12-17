@@ -100,6 +100,13 @@ export const NOTIFICATION_TRIGGERS: NotificationTrigger[] = [
     fallbackExtraIds: HIRE_NOTIFICATION_EXTRA_RECIPIENT_IDS,
   },
   {
+    key: "staff_requisition_submitted",
+    module: "HR",
+    label: "New Staff Requisition",
+    description: "Sent when a department files a staff requisition (e.g. Asheville needs 1 Technician) — waiting for HR to approve.",
+    defaultRoles: ["HR", "HR_MANAGER"],
+  },
+  {
     key: "hr_trainee_started",
     module: "HR",
     label: "New Technician / Parts Manager Trainee",
