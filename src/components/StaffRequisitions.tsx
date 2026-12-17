@@ -471,7 +471,7 @@ export function StaffRequisitionsHrTab({ onCountChange }: { onCountChange?: (wai
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
-        <select value={status} onChange={(e) => setStatus(e.target.value as StatusFilter)} className={select}>
+        <select value={status} onChange={(e) => setStatus(e.target.value as StatusFilter)} className={`${select} w-full sm:w-56`}>
           <option value="open">Open (waiting + hiring)</option>
           <option value="submitted">Waiting for HR</option>
           <option value="approved">Approved — hiring</option>
@@ -480,15 +480,15 @@ export function StaffRequisitionsHrTab({ onCountChange }: { onCountChange?: (wai
           <option value="cancelled">Cancelled</option>
           <option value="all">All</option>
         </select>
-        <select value={department} onChange={(e) => setDepartment(e.target.value as StaffReqDepartment | "")} className={select}>
+        <select value={department} onChange={(e) => setDepartment(e.target.value as StaffReqDepartment | "")} className={`${select} w-full sm:w-56`}>
           <option value="">All departments</option>
           {STAFF_REQ_DEPARTMENTS.map((d) => <option key={d.key} value={d.key}>{d.label}</option>)}
         </select>
-        <select value={branch} onChange={(e) => setBranch(e.target.value)} className={select}>
+        <select value={branch} onChange={(e) => setBranch(e.target.value)} className={`${select} w-full sm:w-56`}>
           <option value="">All branches</option>
           {branches.map((b) => <option key={b} value={b}>{b}</option>)}
         </select>
-        <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search position, name…" className={`${select} w-56`} />
+        <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search position, name…" className={`${select} w-full sm:w-56`} />
       </div>
 
       {!canWork && <p className="text-xs text-amber-200">Only HR, HR Manager or Admin can work these requests.</p>}
@@ -549,7 +549,7 @@ function HrActions({
           value={r.handledBy ?? ""}
           disabled={busy}
           onChange={(e) => void run(() => setStaffRequisitionHandler(r, e.target.value || null), "Saved.")}
-          className="glass-input rounded-md px-2 py-1 text-xs"
+          className="glass-input w-auto rounded-md px-2 py-1 text-xs"
         >
           <option value="">— Nobody yet —</option>
           {hrPeople.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
