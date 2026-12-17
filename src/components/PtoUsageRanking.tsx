@@ -12,12 +12,13 @@
  * two together are what Self Service deducts.
  */
 import { useMemo, useState, type ReactNode } from "react";
-import { ArrowDown, ArrowUp, ArrowUpDown, Loader2 } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, Download, Loader2 } from "lucide-react";
 import { useColumnFunnels } from "@/hooks/useColumnFunnels";
 import { usePtoHireDates } from "@/components/PtoBalanceSummary";
 import type { ProfileRow } from "@/lib/supabase/users";
 import { getRoleDepartmentBreakdown } from "@/lib/roleLabels";
 import { localISODate, todayISO } from "@/lib/localDate";
+import { downloadStyledReport, type ReportColumn, type ReportSheet } from "@/lib/styledReportExport";
 import {
   ptoYearWindow,
   ptoRequestsInYear,
@@ -106,18 +107,19 @@ export function PtoUsageRanking({ profiles, requests }: { profiles: ProfileRow[]
       ? sickRequestsInYear(mine, window)
       : mine.filter((r) => UNPAID_TYPES.includes(r.ptoType) && r.status !== "denied" && r.status !== "cancelled" && r.startDate >= window.start && r.startDate < window.end);
 
-  const rows = useMemo<UsageRow[]>(() => {
+  /** Everyone's usage of one leave kind, ranked — the table shows one kind, the Excel download all three. */
+  const buildRows = (k: Kind): UsageRow[] => {
     if (!hireDates) return [];
     const built = profiles.map((p) => {
       const hire = hireDates.get(p.id) ?? null;
       const mine = requestsByProfile.get(p.id) ?? [];
-      const w = kind === "paid" ? ptoYearWindow(hire, p.created_at ?? null, today) : sickYearWindow(hire, p.created_at ?? null, today);
-      const inYear = w ? inWindow(mine, w, kind) : [];
+      const w = k === "paid" ? ptoYearWindow(hire, p.created_at ?? null, today) : sickYearWindow(hire, p.created_at ?? null, today);
+      const inYear = w ? inWindow(mine, w, k) : [];
       const approvedRows = inYear.filter((r) => r.status === "approved");
       const used = approvedRows.filter((r) => r.startDate <= today).reduce((s, r) => s + days(r), 0);
       const approved = approvedRows.filter((r) => r.startDate > today).reduce((s, r) => s + days(r), 0);
       const pending = inYear.filter((r) => r.status === "pending").reduce((s, r) => s + days(r), 0);
-      const allowance = w && kind !== "unpaid" ? w.allowance : null;
+      const allowance = w && k !== "unpaid" ? w.allowance : null;
       return {
         profile: p,
         name: p.display_name || p.email || "—",
@@ -125,7 +127,7 @@ export function PtoUsageRanking({ profiles, requests }: { profiles: ProfileRow[]
         branch: p.assigned_branch || "—",
         window: w ? { start: w.start, end: w.end } : null,
         allowance,
-        eligibleOn: kind === "paid" && !w ? ptoEligibleDate(hire, p.created_at ?? null) : null,
+        eligibleOn: k === "paid" && !w ? ptoEligibleDate(hire, p.created_at ?? null) : null,
         used,
         approved,
         pending,
@@ -144,8 +146,165 @@ export function PtoUsageRanking({ profiles, requests }: { profiles: ProfileRow[]
     );
     built.forEach((r, i) => { r.rank = i + 1; });
     return built;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [profiles, hireDates, requestsByProfile, kind, today]);
+  };
+
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const rows = useMemo<UsageRow[]>(() => buildRows(kind), [profiles, hireDates, requestsByProfile, kind, today]);
+
+  // One Excel file: an Overview (each leave kind's totals, split by branch),
+  // then for PTO (Paid), Sick Leave and Unpaid a Summary (everyone ranked,
+  // like the table) and a Breakdown (each request counted in those totals).
+  // Everyone on this page — the column filters only narrow the screen.
+  const [exporting, setExporting] = useState(false);
+  const downloadExcel = async () => {
+    setExporting(true);
+    try {
+      const xlDate = (iso: string | null | undefined) => {
+        if (!iso) return null;
+        const day = iso.length === 10 ? iso : localISODate(new Date(iso));
+        const [y, m, d] = day.split("-");
+        return `${Number(m)}/${Number(d)}/${y}`;
+      };
+      const legend = "Used = approved and already started · Approved = approved, still to come · Pending = waiting for approval.";
+      const built = (["paid", "sick", "unpaid"] as Kind[]).map((k) => ({ k, meta: KINDS.find((x) => x.key === k)!, list: buildRows(k) }));
+
+      // ---- Overview: a heading row per leave kind, its branches under it ----
+      const sumUp = (list: UsageRow[]) => ({
+        people: list.length,
+        tookLeave: list.filter((r) => r.used + r.approved + r.pending > 0).length,
+        used: list.reduce((s, r) => s + r.used, 0),
+        approved: list.reduce((s, r) => s + r.approved, 0),
+        pending: list.reduce((s, r) => s + r.pending, 0),
+        usedUp: list.filter((r) => r.window && r.allowance && r.left === 0).length,
+        notEligible: list.filter((r) => !r.window).length,
+      });
+      const overviewRows: (string | number | null)[][] = [];
+      const overviewKinds: ("group" | "detail")[] = [];
+      for (const { k, meta, list } of built) {
+        const line = (label: string, t: ReturnType<typeof sumUp>) => [label, t.people, t.tookLeave, t.used, t.approved, t.pending, k === "unpaid" ? null : t.usedUp, t.notEligible];
+        overviewRows.push(line(meta.label, sumUp(list)));
+        overviewKinds.push("group");
+        const byBranch = new Map<string, UsageRow[]>();
+        for (const r of list) {
+          const l = byBranch.get(r.branch);
+          if (l) l.push(r); else byBranch.set(r.branch, [r]);
+        }
+        const branches = [...byBranch.entries()]
+          .map(([branch, l]) => ({ branch, t: sumUp(l) }))
+          .sort((a, b) => b.t.used - a.t.used || b.t.approved + b.t.pending - (a.t.approved + a.t.pending) || a.branch.localeCompare(b.branch));
+        for (const { branch, t } of branches) {
+          overviewRows.push(line(branch, t));
+          overviewKinds.push("detail");
+        }
+      }
+      const overview: ReportSheet = {
+        name: "Overview",
+        title: "PTO Usage — Overview",
+        subtitle: `As of ${fmtDate(today)} · PTO (Paid), Sick Leave and Unpaid, each split by branch (use + / − on the left to fold a branch list)`,
+        note: `${legend} Each person counts in their own leave year (from their hire date). Days.`,
+        columns: [
+          { header: "Leave / Branch", width: 28 },
+          { header: "People", width: 10, align: "right" },
+          { header: "Took leave", width: 12, align: "right" },
+          { header: "Used (days)", width: 12, align: "right" },
+          { header: "Approved (days)", width: 15, align: "right" },
+          { header: "Pending (days)", width: 14, align: "right" },
+          { header: "Allowance used up", width: 16, align: "right" },
+          { header: "Not eligible yet / no hire date", width: 20, align: "right", wrap: true },
+        ],
+        rows: overviewRows,
+        rowKinds: overviewKinds,
+      };
+
+      // ---- Per leave kind: Summary (ranking) + Breakdown (each request) ----
+      const perKind: ReportSheet[] = built.flatMap(({ k, meta, list }) => {
+        const withAllowance = k !== "unpaid";
+        const columns: ReportColumn[] = [
+          { header: "#", width: 6, align: "center" },
+          { header: "Employee", width: 28 },
+          { header: "Department", width: 22 },
+          { header: "Branch", width: 18 },
+          { header: "Used (days)", width: 12, align: "right", total: true },
+          { header: "Approved (days)", width: 15, align: "right", total: true },
+          { header: "Pending (days)", width: 14, align: "right", total: true },
+          ...(withAllowance
+            ? [
+                { header: "Left (days)", width: 12, align: "right" as const },
+                { header: "Allowance (days)", width: 16, align: "right" as const },
+              ]
+            : []),
+          { header: "Leave Year From", width: 16 },
+          { header: "Leave Year To", width: 16 },
+          { header: "Note", width: 26 },
+        ];
+        const summaryRows = list.map((r) => [
+          r.rank,
+          r.name,
+          r.department,
+          r.branch,
+          r.used,
+          r.approved,
+          r.pending,
+          ...(withAllowance ? [r.window ? r.left : null, r.window ? r.allowance : null] : []),
+          r.window ? xlDate(r.window.start) : null,
+          r.window ? xlDate(lastDayOf(r.window.end)) : null,
+          r.window ? null : r.eligibleOn ? `Not eligible yet — eligible ${fmtDate(r.eligibleOn)}` : "No hire date on file",
+        ]);
+        const summary: ReportSheet = {
+          name: `${meta.label} Summary`,
+          title: `PTO Usage — ${meta.label} — Summary`,
+          subtitle: `As of ${fmtDate(today)} · ${summaryRows.length} people, most used first`,
+          note: `${meta.note} ${legend}`,
+          columns,
+          rows: summaryRows,
+          totalsRow: true,
+        };
+
+        // Every request behind those numbers: this leave year, denied and cancelled left out — the same ones the Summary adds up.
+        const breakdownRows: (string | number | null)[][] = [];
+        for (const r of list) {
+          if (!r.window) continue;
+          const counted = [...inWindow(requestsByProfile.get(r.profile.id) ?? [], r.window, k)].sort((a, b) => a.startDate.localeCompare(b.startDate));
+          for (const q of counted) {
+            const status = q.status === "approved" ? (q.startDate <= today ? "Taken" : "Approved (upcoming)") : q.status === "pending" ? "Pending" : q.status.charAt(0).toUpperCase() + q.status.slice(1);
+            breakdownRows.push([r.name, r.department, r.branch, TYPE_LABEL[q.ptoType], xlDate(q.startDate), xlDate(q.endDate), days(q), status, xlDate(q.createdAt), q.status === "approved" ? xlDate(q.reviewedAt) : null]);
+          }
+        }
+        const breakdown: ReportSheet = {
+          name: `${meta.label} Breakdown`,
+          title: `PTO Usage — ${meta.label} — Breakdown`,
+          subtitle: `As of ${fmtDate(today)} · ${breakdownRows.length} request${breakdownRows.length === 1 ? "" : "s"}, in Summary order (most used first), oldest first per person`,
+          note: `Every request counted on the ${meta.label} Summary sheet: each person's current leave year, denied and cancelled left out.`,
+          columns: [
+            { header: "Employee", width: 28 },
+            { header: "Department", width: 22 },
+            { header: "Branch", width: 18 },
+            { header: "Type", width: 14 },
+            { header: "From", width: 12 },
+            { header: "To", width: 12 },
+            { header: "Days", width: 8, align: "right", total: true },
+            { header: "Status", width: 20 },
+            { header: "Submitted", width: 12 },
+            { header: "Approved On", width: 13 },
+          ],
+          rows: breakdownRows,
+          statusColumn: 7,
+          statusStyles: {
+            Taken: { fill: "FFDCFCE7", font: "FF166534" },
+            "Approved (upcoming)": { fill: "FFCFFAFE", font: "FF155E75" },
+            Pending: { fill: "FFFEF9C3", font: "FF854D0E" },
+          },
+          totalsRow: true,
+        };
+        return [summary, breakdown];
+      });
+      await downloadStyledReport(`PTO Usage ${today}.xlsx`, [overview, ...perKind]);
+    } catch (err) {
+      window.alert(`Couldn't make the Excel file: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setExporting(false);
+    }
+  };
 
   const yearLabel = (r: UsageRow) =>
     r.window ? `${fmtDate(r.window.start)} – ${fmtDate(lastDayOf(r.window.end))}` : r.eligibleOn ? `Eligible ${fmtDate(r.eligibleOn)}` : "No hire date";
@@ -250,6 +409,16 @@ export function PtoUsageRanking({ profiles, requests }: { profiles: ProfileRow[]
               </button>
             ))}
           </div>
+          <button
+            type="button"
+            onClick={() => void downloadExcel()}
+            disabled={!hireDates || exporting}
+            className="inline-flex items-center gap-1.5 rounded-md border border-green-500/30 bg-green-500/10 px-3 py-1 text-xs font-semibold text-green-200 hover:bg-green-500/20 disabled:opacity-50"
+            title="One Excel file with three sheets: PTO (Paid), Sick Leave and Unpaid"
+          >
+            {exporting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+            Download Excel
+          </button>
         </div>
       </div>
       <p className="mb-4 text-xs text-slate-400">
