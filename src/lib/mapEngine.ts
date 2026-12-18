@@ -183,17 +183,19 @@ function stateZipMismatch(query: string, gotStateCode: string | undefined | null
   return false;
 }
 
-async function geocodeWithGoogle(query: string): Promise<ProviderHit | null> {
+async function geocodeWithGoogle(query: string, near?: LatLng | null): Promise<ProviderHit | null> {
   await loadGoogleMapsScript();
   const maps = (window as any).google?.maps;
   if (!maps) return null;
   const geocoder = new maps.Geocoder();
+  // near: prefer the match around this point (a bare town name → the namesake nearest the branch office).
+  const bounds = near ? new maps.LatLngBounds({ lat: near.lat - 1.5, lng: near.lng - 1.5 }, { lat: near.lat + 1.5, lng: near.lng + 1.5 }) : undefined;
   return new Promise((resolve) => {
     // Every ticket/office address in this app is US-only — without this,
     // a small town that happens to share a name with a well-known place
     // abroad (e.g. "Canton, NC" vs. Guangzhou, historically "Canton") can
     // resolve to entirely the wrong country.
-    geocoder.geocode({ address: query, componentRestrictions: { country: "US" } }, (results: any, status: string) => {
+    geocoder.geocode({ address: query, componentRestrictions: { country: "US" }, ...(bounds ? { bounds } : {}) }, (results: any, status: string) => {
       if (status === "OK" && results?.[0]) {
         const r = results[0];
         const pos = r.geometry.location;
@@ -213,7 +215,7 @@ async function geocodeWithGoogle(query: string): Promise<ProviderHit | null> {
   });
 }
 
-async function geocodeWithGeoapify(query: string): Promise<ProviderHit | null> {
+async function geocodeWithGeoapify(query: string, near?: LatLng | null): Promise<ProviderHit | null> {
   if (!GEOAPIFY_API_KEY) {
     console.warn("geocodeWithGeoapify: VITE_GEOAPIFY_API_KEY is not set — cannot geocode in Leaflet mode.");
     return null;
@@ -223,7 +225,9 @@ async function geocodeWithGeoapify(query: string): Promise<ProviderHit | null> {
   // abroad — e.g. "Canton, NC" vs. Guangzhou (historically "Canton" in
   // English) — can resolve to the wrong country entirely, which is exactly
   // what put a technician's actual route on the map somewhere overseas.
-  const url = `https://api.geoapify.com/v1/geocode/search?text=${encodeURIComponent(query)}&filter=countrycode:us&limit=1&apiKey=${GEOAPIFY_API_KEY}`;
+  // near: prefer the match closest to this point (a bare town name → the namesake nearest the branch office).
+  const bias = near ? `&bias=proximity:${near.lng},${near.lat}` : "";
+  const url = `https://api.geoapify.com/v1/geocode/search?text=${encodeURIComponent(query)}&filter=countrycode:us${bias}&limit=1&apiKey=${GEOAPIFY_API_KEY}`;
   try {
     const res = await fetch(url);
     if (!res.ok) return null;
@@ -363,8 +367,8 @@ function deriveQueryTiers(query: string): Array<{ q: string; zip?: string; appro
 
 const BARE_ZIP_QUERY = /^(\d{5})(?:-\d{4})?,\s*USA$/i;
 
-async function providerGeocode(provider: "google" | "leaflet", q: string): Promise<ProviderHit | null> {
-  const primary = provider === "google" ? await geocodeWithGoogle(q) : await geocodeWithGeoapify(q);
+async function providerGeocode(provider: "google" | "leaflet", q: string, near?: LatLng | null): Promise<ProviderHit | null> {
+  const primary = provider === "google" ? await geocodeWithGoogle(q, near) : await geocodeWithGeoapify(q, near);
   if (primary && !primary.fuzzy) return primary;
   // Secondary provider — Google mode falls back to Geoapify (when the key is
   // set); Leaflet mode does NOT fall back to Google, to keep "Leaflet =
@@ -372,7 +376,7 @@ async function providerGeocode(provider: "google" | "leaflet", q: string): Promi
   // rural road the other is missing. A non-fuzzy secondary hit beats a fuzzy
   // primary one.
   if (provider === "google" && GEOAPIFY_API_KEY) {
-    const secondary = await geocodeWithGeoapify(q);
+    const secondary = await geocodeWithGeoapify(q, near);
     if (secondary && !secondary.fuzzy) return secondary;
     return primary ?? secondary;
   }
@@ -392,41 +396,50 @@ const sessionDetailedCache = new Map<string, GeocodeResult | null>();
 export async function geocodeAddress(
   provider: "google" | "leaflet",
   query: string,
+  /**
+   * fresh: skip this session's and the database's cached answer and ask the geocoder again (Report Wrong Location).
+   * near: prefer the match nearest this point — for a bare town name, the namesake nearest the branch office.
+   * A near-biased answer depends on where it was asked from, so it's never read from or written to the
+   * shared database cache, and the session cache keys it by that point too.
+   */
+  opts: { fresh?: boolean; near?: LatLng | null } = {},
 ): Promise<GeocodeResult | null> {
   if (!query) return null;
-  if (sessionDetailedCache.has(query)) return sessionDetailedCache.get(query)!;
+  const near = opts.near ?? null;
+  const sessionKey = near ? `${query}@${near.lat.toFixed(2)},${near.lng.toFixed(2)}` : query;
+  if (!opts.fresh && sessionDetailedCache.has(sessionKey)) return sessionDetailedCache.get(sessionKey)!;
 
   const zipShortcut = query.match(BARE_ZIP_QUERY);
   if (zipShortcut) {
     const p = await geocodeZipCode(zipShortcut[1]);
     const res = p ? { ...p, approximate: false } : null;
-    sessionDetailedCache.set(query, res);
+    sessionDetailedCache.set(sessionKey, res);
     return res;
   }
 
-  const dbHit = await lookupGeocode(query);
+  const dbHit = opts.fresh || near ? null : await lookupGeocode(query);
   if (dbHit) {
     const res: GeocodeResult = { ...dbHit, approximate: false };
-    sessionDetailedCache.set(query, res);
+    sessionDetailedCache.set(sessionKey, res);
     return res;
   }
 
   for (const tier of deriveQueryTiers(query)) {
     if (!tier.q) continue;
-    const hit = tier.zip ? await geocodeZipCode(tier.zip) : await providerGeocode(provider, tier.q);
+    const hit = tier.zip ? await geocodeZipCode(tier.zip) : await providerGeocode(provider, tier.q, near);
     if (!hit) continue;
     const fuzzy = "fuzzy" in hit ? Boolean(hit.fuzzy) : false;
     const approximate: boolean = tier.approximate || fuzzy;
     const res: GeocodeResult = { lat: hit.lat, lng: hit.lng, approximate };
-    sessionDetailedCache.set(query, res);
+    sessionDetailedCache.set(sessionKey, res);
     // Only a clean, address-precise hit is written back to the shared DB
     // cache — a ZIP centroid or a fuzzy match must not get promoted to
     // "the address" for every other session and caller.
-    if (!approximate) void storeGeocode(query, { lat: hit.lat, lng: hit.lng });
+    if (!approximate && !near) void storeGeocode(query, { lat: hit.lat, lng: hit.lng });
     return res;
   }
 
-  sessionDetailedCache.set(query, null);
+  sessionDetailedCache.set(sessionKey, null);
   return null;
 }
 
@@ -476,14 +489,16 @@ function releaseGeocodeSlot(): void {
 }
 
 export function makeGeocoder(provider: "google" | "leaflet", cache: Map<string, GeocodedLatLng | null> = sessionGeocodeCache) {
-  return async function geocode(query: string): Promise<GeocodedLatLng | null> {
+  /** near: prefer the match nearest this point (see geocodeAddress) — cached separately from the plain lookup. */
+  return async function geocode(query: string, near?: LatLng | null): Promise<GeocodedLatLng | null> {
     if (!query) return null;
-    if (cache.has(query)) return cache.get(query)!;
+    const key = near ? `${query}@${near.lat.toFixed(2)},${near.lng.toFixed(2)}` : query;
+    if (cache.has(key)) return cache.get(key)!;
     await acquireGeocodeSlot();
     try {
-      const detailed = await geocodeAddress(provider, query);
+      const detailed = await geocodeAddress(provider, query, { near });
       const result: GeocodedLatLng | null = detailed ? { lat: detailed.lat, lng: detailed.lng, approximate: detailed.approximate } : null;
-      cache.set(query, result);
+      cache.set(key, result);
       return result;
     } finally {
       releaseGeocodeSlot();
@@ -725,6 +740,18 @@ function getSavedLocationCoordinates(location: string): LatLng | null {
   } catch {
     return null;
   }
+}
+
+/** A branch's two-letter state from its office record (e.g. "Jackson, TN" → "TN", "Huntsville" → "AL") — "" when unknown. */
+export function getBranchState(location: string): string {
+  const normalized = normalizeLocationForRegionMatch(location || "").toLowerCase();
+  if (!normalized) return "";
+  const match = LOCATIONS_DATA.find((l) => normalizeLocationForRegionMatch(l.location).toLowerCase() === normalized);
+  const state = String(match?.state ?? "").trim().toUpperCase();
+  if (/^[A-Z]{2}$/.test(state)) return state;
+  // "Jackson, TN" style names carry it themselves.
+  const tail = /,\s*([A-Za-z]{2})\s*$/.exec(location || "");
+  return tail ? tail[1].toUpperCase() : "";
 }
 
 export function getOfficeCoordinates(location: string): LatLng | null {

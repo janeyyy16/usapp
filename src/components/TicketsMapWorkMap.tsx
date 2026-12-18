@@ -15,7 +15,9 @@ import { useAuth } from "@/lib/auth";
 import { isTechnicianOnlyRole } from "@/lib/roleLabels";
 import { usePersistedTab } from "@/lib/usePersistedTab";
 import { getCompanyMapProvider, type MapProvider } from "@/lib/supabase/companySettings";
-import { loadGoogleMapsScript, getLeaflet, makeGeocoder, warmGeocodeCache, addRouteDirectionArrow, attachLeafletResizeFix, createBadgeDivIcon, OSM_TILE_URL, OSM_ATTRIBUTION } from "@/lib/mapEngine";
+import { loadGoogleMapsScript, getLeaflet, makeGeocoder, warmGeocodeCache, addRouteDirectionArrow, attachLeafletResizeFix, createBadgeDivIcon, OSM_TILE_URL, OSM_ATTRIBUTION, getBranchState, getOfficeCoordinates } from "@/lib/mapEngine";
+import { locateTicket, ticketAddressQueries } from "@/lib/ticketLocation";
+import { getTicketLocationFixes, type TicketLocationFix } from "@/lib/supabase/ticketLocationFixes";
 import { todayISO } from "@/lib/localDate";
 
 type ColorMode = "status" | "tech";
@@ -116,6 +118,16 @@ function buildTicketGeocodeQuery(ticket: TicketRecord): string {
   return parts.join(", ").trim() || zipCode || ticket.location || "";
 }
 
+/** The ticket's address as recorded — for the shared placement rules (src/lib/ticketLocation.ts). */
+function ticketGeoParts(ticket: TicketRecord) {
+  return {
+    street: ticket.address || ticket.customer_address || "",
+    city: ticket.city || ticket.customer_city || "",
+    state: ticket.state || ticket.customer_state || "",
+    zip: ticket.zip || ticket.customer_zip || "",
+  };
+}
+
 function getToneClass(mode: ColorMode, ticket: TicketRecord, index: number) {
   if (mode === "tech") return `tone-tech-${index % 6}`;
   const status = String(ticket.status || "").toLowerCase();
@@ -161,6 +173,11 @@ export function TicketsMapWorkMap({ mod, sub }: { mod: ModuleDef; sub: SubModule
   // "Tickets on Other Days" toggle. When false, only tickets scheduled
   // exactly on the selected date appear at all.
   const [showOtherDayTickets, setShowOtherDayTickets] = useState(true);
+  // Pins corrected with Report Wrong Location (Work Planner, migration 0537) — used before any geocoding.
+  const [locationFixes, setLocationFixes] = useState<Map<string, TicketLocationFix>>(new Map());
+  useEffect(() => {
+    getTicketLocationFixes().then(setLocationFixes).catch((err) => console.warn("[work map] corrected locations didn't load:", err));
+  }, []);
   const [ready, setReady] = useState(false);
   const [mapReady, setMapReady] = useState(false);
   // True while pins for the current filters are still being geocoded/
@@ -628,23 +645,29 @@ export function TicketsMapWorkMap({ mod, sub }: { mod: ModuleDef; sub: SubModule
         const directLng = typeof ticket.lng === "number" ? ticket.lng : typeof ticket.longitude === "number" ? ticket.longitude : null;
         return directLat == null || directLng == null;
       })
-      .map((ticket) => buildTicketGeocodeQuery(ticket))
+      .filter((ticket) => !locationFixes.has(String(ticket._id ?? "")))
+      .map((ticket) => ticketAddressQueries(ticketGeoParts(ticket), getBranchState(ticket.location)).queries[0] || buildTicketGeocodeQuery(ticket))
       .filter(Boolean) as string[];
 
     warmGeocodeCache(queriesToWarm).then(() => {
       if (cancelled) return;
 
       const ticketPositions = visibleTickets.map(async (ticket) => {
+        // Reported wrong and corrected on the Work Planner — that pin wins.
+        const fix = locationFixes.get(String(ticket._id ?? ""));
+        if (fix) return { ticket, position: { lat: fix.lat, lng: fix.lng } };
         const directLat = typeof ticket.lat === "number" ? ticket.lat : typeof ticket.latitude === "number" ? ticket.latitude : null;
         const directLng = typeof ticket.lng === "number" ? ticket.lng : typeof ticket.longitude === "number" ? ticket.longitude : null;
         if (directLat != null && directLng != null) {
           return { ticket, position: { lat: directLat, lng: directLng } };
         }
 
-        const fullQuery = buildTicketGeocodeQuery(ticket);
-        if (!fullQuery) return { ticket, position: null };
-
-        return { ticket, position: await geocode(fullQuery) };
+        // The address with a missing state taken from the branch, never a spot
+        // more than 200 mi from the branch office (a bare "HUNTINGDON" found
+        // Huntingdon, PA for a Jackson, TN customer); else the branch itself.
+        const located = await locateTicket(geocode, ticketGeoParts(ticket), getBranchState(ticket.location), getOfficeCoordinates(ticket.location));
+        if (located) return { ticket, position: { lat: located.lat, lng: located.lng } };
+        return { ticket, position: ticket.location ? await geocode(ticket.location) : null };
       });
 
       Promise.all(ticketPositions).then((results) => {
@@ -867,7 +890,7 @@ export function TicketsMapWorkMap({ mod, sub }: { mod: ModuleDef; sub: SubModule
     return () => {
       cancelled = true;
     };
-  }, [mapReady, mapProvider, selectedLocation, visibleTickets, L]);
+  }, [mapReady, mapProvider, selectedLocation, visibleTickets, L, locationFixes]);
 
   // When the user selects a ticket (marker OR sidebar card), open an
   // anchored InfoWindow at that ticket's pin. The InfoWindow is created

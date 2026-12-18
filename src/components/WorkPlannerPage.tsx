@@ -19,12 +19,14 @@ import {
   getLatestVisitTriageNoteByTicketIds,
 } from "@/lib/supabase/tickets";
 import { getLocations as sbGetLocations } from "@/lib/supabase/locationManagement";
-import { getCompanyTechnicians, type TechnicianOption, type TechnicianHome } from "@/lib/supabase/users";
+import { getCompanyTechnicians, getMyProfileId, type TechnicianOption, type TechnicianHome } from "@/lib/supabase/users";
 import { lookupZip } from "@/lib/zipCoverage";
 import { useAuth } from "@/lib/auth";
 import { getCompanyMapProvider, getCompanyDefaultTechnician, type MapProvider } from "@/lib/supabase/companySettings";
 import { useSmartBack } from "@/hooks/useSmartBack";
-import { loadGoogleMapsScript, getLeaflet, makeGeocoder, warmGeocodeCache, addRouteDirectionArrow, attachLeafletResizeFix, createBadgeDivIcon, OSM_TILE_URL, OSM_ATTRIBUTION } from "@/lib/mapEngine";
+import { loadGoogleMapsScript, getLeaflet, makeGeocoder, warmGeocodeCache, addRouteDirectionArrow, attachLeafletResizeFix, createBadgeDivIcon, OSM_TILE_URL, OSM_ATTRIBUTION, geocodeAddress, getBranchState, getOfficeCoordinates } from "@/lib/mapEngine";
+import { MAX_MILES_FROM_BRANCH, locateTicket, milesFrom, ticketAddressQueries, type LocatedTicket } from "@/lib/ticketLocation";
+import { deleteTicketLocationFix, getTicketLocationFixes, saveTicketLocationFix, type TicketLocationFix } from "@/lib/supabase/ticketLocationFixes";
 import { branchMatchKey } from "@/lib/branchName";
 
 type TicketRecord = Record<string, any> & {
@@ -200,6 +202,9 @@ function createPlannerTickets(rows: TicketRecord[], liveTechnicians: TechnicianO
       state: String(state),
       zip: String(zip),
       address: fullAddress,
+      // The address as recorded (no branch-name fallbacks) — what the map looks up (src/lib/ticketLocation.ts).
+      geoStreet: String(streetAddress),
+      geoCity: String(row.city || row.customer_city || ""),
       delay: Number(row.delay ?? 0),
       aging: Number(row.aging ?? 0),
       phone: String(row.phone || row.customer_cell_phone_1 || ""),
@@ -365,7 +370,7 @@ function LocationMultiSelect({ options, selected, onChange }: { options: string[
 export function WorkPlannerPage({ mod, sub }: Props) {
   const navigate = useNavigate();
   const goBackToTickets = useSmartBack(() => navigate({ to: "/m/$module", params: { module: mod.slug } }));
-  const { email, ready, allowedLocations, role, extraRoles, isTrainee } = useAuth();
+  const { email, ready, allowedLocations, role, extraRoles, isTrainee, uid, displayName } = useAuth();
   const locationChoices = allowedLocations === null
     ? (LOCATION_OPTIONS as unknown as string[])
     : (LOCATION_OPTIONS as unknown as string[]).filter((l) => allowedLocations.includes(l));
@@ -424,12 +429,30 @@ export function WorkPlannerPage({ mod, sub }: Props) {
   const [plannerTickets, setPlannerTickets] = useState<PlannerTicket[]>([]);
   const [changedTickets, setChangedTickets] = useState<Array<{ type: string; ticketNum: string; scheduleDate: string; newTimeSlot: string; previousTimeSlot: string; technician: string; timestamp: string }>>([]);
   const [selectedTicket, setSelectedTicket] = useState<PlannerTicket | null>(null);
+  // ── Report Wrong Location (migration 0537) — corrected pins by ticket id,
+  // used before any geocoding; where/how each pin was placed, for the pop-up. ──
+  const [locationFixes, setLocationFixes] = useState<Map<string, TicketLocationFix>>(new Map());
+  useEffect(() => {
+    getTicketLocationFixes().then(setLocationFixes).catch((err) => console.warn("[work planner] corrected locations didn't load:", err));
+  }, []);
+  const pinInfoRef = useRef<Map<string, { lat: number; lng: number; query: string | null; milesFromBranch: number | null; fixed: boolean; fallback: boolean }>>(new Map());
+  const [wrongLocOpen, setWrongLocOpen] = useState(false);
+  const [wrongLocBusy, setWrongLocBusy] = useState(false);
+  const [wrongLocTyped, setWrongLocTyped] = useState("");
+  const [wrongLocResult, setWrongLocResult] = useState<LocatedTicket | null>(null);
+  const [wrongLocMessage, setWrongLocMessage] = useState<{ tone: "info" | "error" | "ok"; text: string } | null>(null);
   // Latest Visit Log Triage Note for whichever ticket is open in the detail
   // popup — lives on the `visits` table (getLatestVisitTriageNoteByTicketIds),
   // not the ticket row itself, so it's fetched on demand per selection
   // rather than eagerly for every ticket on the board.
   const [selectedTicketTriageNote, setSelectedTicketTriageNote] = useState("");
   const selectedTicketId = String(selectedTicket?._id ?? "").trim();
+  useEffect(() => {
+    setWrongLocOpen(false);
+    setWrongLocTyped("");
+    setWrongLocResult(null);
+    setWrongLocMessage(null);
+  }, [selectedTicketId]);
   useEffect(() => {
     if (!selectedTicketId) {
       setSelectedTicketTriageNote("");
@@ -998,9 +1021,10 @@ export function WorkPlannerPage({ mod, sub }: Props) {
     // Work Map. Only covers the primary attempt; the fallback chain below
     // (city+state+zip, city+state, zip, location name) still runs live and
     // unchanged for tickets whose primary address is a genuine cache miss.
+    const geoParts = (ticket: PlannerTicket) => ({ street: ticket.geoStreet, city: ticket.geoCity, state: ticket.state, zip: ticket.zip });
     const primaryQueries = mapVisibleTickets
-      .filter((ticket) => !geocodeCacheRef.current.has(`${ticket.location}:${ticket.ticketNo}`))
-      .map((ticket) => ticket.address)
+      .filter((ticket) => !locationFixes.has(String(ticket._id ?? "")) && !geocodeCacheRef.current.has(`${ticket.location}:${ticket.ticketNo}`))
+      .map((ticket) => ticketAddressQueries(geoParts(ticket), getBranchState(ticket.location)).queries[0])
       .filter(Boolean) as string[];
 
     warmGeocodeCache(primaryQueries).then(() => {
@@ -1008,44 +1032,38 @@ export function WorkPlannerPage({ mod, sub }: Props) {
 
       Promise.all(
         mapVisibleTickets.map(async (ticket) => {
+          const ticketId = String(ticket._id ?? "");
+          // Reported wrong and corrected (Report Wrong Location) — that pin wins.
+          const fix = locationFixes.get(ticketId);
+          if (fix) {
+            pinInfoRef.current.set(ticketId, { lat: fix.lat, lng: fix.lng, query: fix.addressUsed, milesFromBranch: milesFrom(getOfficeCoordinates(ticket.location), fix), fixed: true, fallback: false });
+            return { ticket, position: { lat: fix.lat, lng: fix.lng } };
+          }
           const cacheKey = `${ticket.location}:${ticket.ticketNo}`;
           if (geocodeCacheRef.current.has(cacheKey)) {
             return { ticket, position: geocodeCacheRef.current.get(cacheKey) };
           }
 
-          // Try full address first
-          let position = ticket.address ? await geocode(ticket.address) : null;
+          // The address as recorded, a missing state taken from the branch,
+          // and never a spot more than 200 mi from the branch office (a city
+          // name alone — "HUNTINGDON" — found Huntingdon, PA for a Jackson, TN
+          // customer). See src/lib/ticketLocation.ts.
+          const office = getOfficeCoordinates(ticket.location);
+          const located = await locateTicket(geocode, geoParts(ticket), getBranchState(ticket.location), office);
+          let position: { lat: number; lng: number } | null = located ? { lat: located.lat, lng: located.lng } : null;
+          let fallback = false;
 
-          const tState = (ticket as any).state || "";
-          const tZip = (ticket as any).zip || "";
-
-          // Fallback 1: city + state + zip
-          if (!position && ticket.city) {
-            const cityStateZip = `${ticket.city}, ${tState} ${tZip}`.replace(/\s+/g, " ").trim();
-            console.log(`Trying fallback for ${ticket.ticketNo}: ${cityStateZip}`);
-            position = await geocode(cityStateZip);
-          }
-
-          // Fallback 2: city + state
-          if (!position && ticket.city) {
-            const cityState = `${ticket.city}, ${tState}`.replace(/\s+/g, " ").trim();
-            console.log(`Trying city fallback for ${ticket.ticketNo}: ${cityState}`);
-            position = await geocode(cityState);
-          }
-
-          // Fallback 3: zip only
-          if (!position && tZip) {
-            position = await geocode(tZip);
-          }
-
-          // Fallback 4: Try location name
+          // Last resort: the branch itself.
           if (!position && ticket.location) {
             console.log(`Trying location fallback for ${ticket.ticketNo}: ${ticket.location}`);
             position = await geocode(ticket.location);
+            fallback = !!position;
           }
 
           if (!position) {
             console.error(`All geocoding attempts failed for ticket ${ticket.ticketNo}`);
+          } else {
+            pinInfoRef.current.set(ticketId, { lat: position.lat, lng: position.lng, query: located?.query ?? ticket.location, milesFromBranch: located?.milesFromBranch ?? null, fixed: false, fallback });
           }
 
           geocodeCacheRef.current.set(cacheKey, position);
@@ -1200,7 +1218,7 @@ export function WorkPlannerPage({ mod, sub }: Props) {
     // select), not just transitively through mapVisibleTickets, so it must
     // be in this list or switching branches with the same (often zero)
     // ticket count wouldn't re-plot the office pins.
-  }, [mapReady, mapProvider, mapVisibleTickets, techHomes, L, locationsList]);
+  }, [mapReady, mapProvider, mapVisibleTickets, techHomes, L, locationsList, locationFixes]);
 
   // Pin navigator (prev/next buttons) — pans the map to whichever plotted
   // ticket selectedMarkerIndex now points at. Previously nothing consumed
@@ -1352,6 +1370,100 @@ export function WorkPlannerPage({ mod, sub }: Props) {
   // the open popup's own state so the change is visible immediately in
   // both places without waiting on a full reload.
   const [updatingTicketField, setUpdatingTicketField] = useState<"status" | "technician" | null>(null);
+
+  // ── Report Wrong Location — look the address up again (no cache, the
+  // branch's state, nothing far from the branch office) or find a typed
+  // address, then save that pin for this ticket (migration 0537). ──
+  const selectedFix = selectedTicketId ? locationFixes.get(selectedTicketId) : undefined;
+  const selectedPin = selectedTicketId ? pinInfoRef.current.get(selectedTicketId) : undefined;
+  const selectedBranch = selectedTicket?.location || "";
+  const selectedOffice = selectedBranch ? getOfficeCoordinates(selectedBranch) : null;
+  const sameSpot = (a: { lat: number; lng: number }, b: { lat: number; lng: number }) => Math.abs(a.lat - b.lat) < 0.002 && Math.abs(a.lng - b.lng) < 0.002;
+
+  const handleRecalculateLocation = async () => {
+    if (!selectedTicket) return;
+    setWrongLocBusy(true);
+    setWrongLocMessage(null);
+    setWrongLocResult(null);
+    try {
+      const fresh = (q: string, near?: { lat: number; lng: number } | null) => geocodeAddress(mapProvider ?? "leaflet", q, { fresh: true, near });
+      const hit = await locateTicket(fresh, { street: selectedTicket.geoStreet, city: selectedTicket.geoCity, state: selectedTicket.state, zip: selectedTicket.zip }, getBranchState(selectedBranch), selectedOffice);
+      if (!hit) {
+        setWrongLocMessage({ tone: "error", text: `Couldn't place it from the address on file within ${MAX_MILES_FROM_BRANCH} mi of the ${selectedBranch || "branch"} office. Type the right address or town below.` });
+      } else if (selectedPin && sameSpot(hit, selectedPin)) {
+        setWrongLocMessage({ tone: "info", text: `The address on file ("${hit.query}") gives the same spot. Type the right address or town below.` });
+      } else {
+        setWrongLocResult(hit);
+      }
+    } catch (err) {
+      setWrongLocMessage({ tone: "error", text: err instanceof Error ? err.message : "Couldn't look the address up." });
+    } finally {
+      setWrongLocBusy(false);
+    }
+  };
+
+  const handleFindTypedLocation = async () => {
+    const typed = wrongLocTyped.trim();
+    if (!typed) return;
+    setWrongLocBusy(true);
+    setWrongLocMessage(null);
+    setWrongLocResult(null);
+    try {
+      const hit = await geocodeAddress(mapProvider ?? "leaflet", typed, { fresh: true });
+      if (!hit) setWrongLocMessage({ tone: "error", text: `Couldn't find "${typed}". Try adding the state or ZIP (e.g. "Huntingdon, TN").` });
+      else setWrongLocResult({ lat: hit.lat, lng: hit.lng, query: typed, approximate: hit.approximate, milesFromBranch: milesFrom(selectedOffice, hit) });
+    } catch (err) {
+      setWrongLocMessage({ tone: "error", text: err instanceof Error ? err.message : "Couldn't look that address up." });
+    } finally {
+      setWrongLocBusy(false);
+    }
+  };
+
+  const handleSaveLocation = async () => {
+    if (!selectedTicket || !selectedTicketId || !wrongLocResult) return;
+    setWrongLocBusy(true);
+    try {
+      const me = uid ? await getMyProfileId(uid).catch(() => null) : null;
+      const fix = await saveTicketLocationFix({
+        ticketId: selectedTicketId,
+        ticketNo: selectedTicket.ticketNo,
+        lat: wrongLocResult.lat,
+        lng: wrongLocResult.lng,
+        addressUsed: wrongLocResult.query,
+        previous: selectedPin ? { lat: selectedPin.lat, lng: selectedPin.lng } : null,
+        reportedBy: me,
+        reportedByName: displayName || email || "Someone",
+      });
+      geocodeCacheRef.current.delete(`${selectedTicket.location}:${selectedTicket.ticketNo}`);
+      setLocationFixes((prev) => new Map(prev).set(selectedTicketId, fix));
+      setWrongLocOpen(false);
+      setWrongLocResult(null);
+      setWrongLocTyped("");
+      setWrongLocMessage({ tone: "ok", text: "Saved — the pin moved. Work Map uses it too." });
+    } catch (err) {
+      setWrongLocMessage({ tone: "error", text: err instanceof Error ? err.message : "Couldn't save the location." });
+    } finally {
+      setWrongLocBusy(false);
+    }
+  };
+
+  const handleUndoLocationFix = async () => {
+    if (!selectedTicket || !selectedFix) return;
+    if (!window.confirm("Remove the corrected location? The pin goes back to being found from the address.")) return;
+    setWrongLocBusy(true);
+    try {
+      const me = uid ? await getMyProfileId(uid).catch(() => null) : null;
+      await deleteTicketLocationFix(selectedFix, me);
+      geocodeCacheRef.current.delete(`${selectedTicket.location}:${selectedTicket.ticketNo}`);
+      pinInfoRef.current.delete(selectedTicketId);
+      setLocationFixes((prev) => { const next = new Map(prev); next.delete(selectedTicketId); return next; });
+      setWrongLocMessage({ tone: "info", text: "Corrected location removed." });
+    } catch (err) {
+      setWrongLocMessage({ tone: "error", text: err instanceof Error ? err.message : "Couldn't remove it." });
+    } finally {
+      setWrongLocBusy(false);
+    }
+  };
 
   const handleChangeSelectedTicketStatus = async (newStatus: string) => {
     if (!selectedTicket || newStatus === selectedTicket.status) return;
@@ -1780,6 +1892,7 @@ export function WorkPlannerPage({ mod, sub }: Props) {
                 {selectedTicket?.ticketNo || "Ticket details"}
               </a>
               <button className="google-btn" type="button" onClick={() => selectedTicket && window.open(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(selectedTicket.address || selectedTicket.city || selectedTicket.location || "")}`, "_blank", "noopener,noreferrer")}>Google Maps</button>
+              <button className="google-btn" type="button" style={{ background: wrongLocOpen ? "#374151" : "#4b5563" }} title="The pin is in the wrong place — look the address up again, or type the right one" onClick={() => { setWrongLocOpen((o) => !o); setWrongLocMessage(null); setWrongLocResult(null); }}>Report Wrong Location</button>
             </div>
             <button className="modal-close-btn" type="button" aria-label="Close" onClick={() => setSelectedTicket(null)}><X className="h-5 w-5" /></button>
           </div>
@@ -1836,6 +1949,69 @@ export function WorkPlannerPage({ mod, sub }: Props) {
                   <div className="detail-field"><div className="detail-label">Schedule</div><div className="detail-value"><span className="schedule-box"><CalendarDays className="h-4 w-4" /><span>{selectedTicket.schedule || plannerDate}</span></span></div></div>
                   <div className="detail-field"><div className="detail-label">Posting Date</div><div className="detail-value">{selectedTicket.created || "-"}</div></div>
                 </div>
+                {selectedFix && (
+                  <div className="detail-row">
+                    <div className="detail-field grow">
+                      <div className="text-xs text-emerald-300 flex flex-wrap items-center gap-2">
+                        <MapPin className="h-3.5 w-3.5" />
+                        <span>Location corrected{selectedFix.reportedByName ? ` by ${selectedFix.reportedByName}` : ""} on {new Date(selectedFix.reportedAt).toLocaleDateString()}{selectedFix.addressUsed ? ` — "${selectedFix.addressUsed}"` : ""}{selectedPin?.milesFromBranch != null ? ` · ${selectedPin.milesFromBranch} mi from the ${selectedBranch} office` : ""}</span>
+                        <button type="button" className="underline text-slate-300 hover:text-white disabled:opacity-50" disabled={wrongLocBusy} onClick={() => void handleUndoLocationFix()}>Undo</button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+                {!selectedFix && selectedPin?.fallback && (
+                  <div className="detail-row"><div className="detail-field grow"><div className="text-xs text-amber-300">The address couldn't be found, so the pin is at the {selectedBranch} office — use Report Wrong Location to place it.</div></div></div>
+                )}
+                {wrongLocOpen && (
+                  <div className="detail-row">
+                    <div className="detail-field grow">
+                      <div className="rounded-md border border-white/15 bg-white/5 p-3 space-y-2 text-sm">
+                        <div className="font-semibold text-slate-100">Report wrong location</div>
+                        <div className="text-xs text-slate-300">
+                          {selectedPin
+                            ? `The pin was placed from "${selectedPin.query ?? "the address"}"${selectedPin.milesFromBranch != null ? `, ${selectedPin.milesFromBranch} mi from the ${selectedBranch} office` : ""}.`
+                            : "This ticket has no pin on the map yet."}
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <button type="button" className="google-btn disabled:opacity-50" disabled={wrongLocBusy} onClick={() => void handleRecalculateLocation()}>
+                            {wrongLocBusy && !wrongLocResult ? "Looking up…" : "Recalculate from the address"}
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            className="control-select"
+                            style={{ flex: "1 1 220px", minWidth: 0 }}
+                            placeholder='Or type the right address / town, e.g. "Huntingdon, TN"'
+                            value={wrongLocTyped}
+                            onChange={(e) => setWrongLocTyped(e.target.value)}
+                            onKeyDown={(e) => { if (e.key === "Enter") void handleFindTypedLocation(); }}
+                          />
+                          <button type="button" className="google-btn disabled:opacity-50" style={{ background: "#4b5563" }} disabled={wrongLocBusy || !wrongLocTyped.trim()} onClick={() => void handleFindTypedLocation()}>Find</button>
+                        </div>
+                        {wrongLocResult && (
+                          <div className="rounded border border-emerald-500/30 bg-emerald-500/10 p-2 text-xs text-emerald-100 space-y-1.5">
+                            <div>
+                              New spot from "{wrongLocResult.query}"
+                              {wrongLocResult.milesFromBranch != null ? ` — ${wrongLocResult.milesFromBranch} mi from the ${selectedBranch} office` : ""}
+                              {wrongLocResult.approximate ? " (town-level, not the exact house)" : ""}.
+                            </div>
+                            {wrongLocResult.milesFromBranch != null && wrongLocResult.milesFromBranch > MAX_MILES_FROM_BRANCH && (
+                              <div className="text-amber-300">That's more than {MAX_MILES_FROM_BRANCH} mi from the branch office — check it's the right place before saving.</div>
+                            )}
+                            <div className="flex gap-2">
+                              <button type="button" className="google-btn disabled:opacity-50" style={{ background: "#059669" }} disabled={wrongLocBusy} onClick={() => void handleSaveLocation()}>Save this location</button>
+                              <button type="button" className="google-btn" style={{ background: "#4b5563" }} onClick={() => setWrongLocResult(null)}>Cancel</button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+                {wrongLocMessage && (
+                  <div className="detail-row"><div className="detail-field grow"><div className={`text-xs ${wrongLocMessage.tone === "error" ? "text-red-300" : wrongLocMessage.tone === "ok" ? "text-emerald-300" : "text-slate-300"}`}>{wrongLocMessage.text}</div></div></div>
+                )}
                 <div className="detail-row"><div className="detail-field grow"><div className="detail-label">Contact</div><div className="detail-value">{selectedTicket.phone || "-"}</div></div></div>
                 <hr className="detail-divider" />
                 <div className="detail-row">
