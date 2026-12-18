@@ -21,6 +21,7 @@ import { downloadSignableDocumentPdf } from "@/lib/downloadSignableDocumentPdf";
 import { downloadStyledReport, type ReportSheet } from "@/lib/styledReportExport";
 import type { CustomFormField } from "@/lib/formElements";
 import { saveCompanyPart } from "@/lib/customFormCompletion";
+import { awaitingPerson, companySignerLabel, newPersonToken, personPresetAnswers, personSignPath, personStepNeeded, submissionStage } from "@/lib/customFormCompanyFirst";
 import { canSignSection, inSigningOrder, isSectionsTurn, isSignerSectionComplete, sectionSigner, signerSectionName, splitSignerSections, type CurrentSigner } from "@/lib/customFormSections";
 import {
   getCustomForms,
@@ -38,6 +39,7 @@ import {
   disconnectGoogleDrive,
   companyFields,
   isAwaitingCompany,
+  startCompanyFirstSubmission,
   type CustomForm,
   type CustomFormSubmission,
   type CustomFormSubmissionStatus,
@@ -111,7 +113,7 @@ export function CustomFormsPanel() {
   );
   /** Awaiting the company's part AND there's a part left that's this person's to sign. */
   const canComplete = (form: CustomForm | undefined, submission: CustomFormSubmission): boolean => {
-    if (!form || !isAwaitingCompany(form, submission)) return false;
+    if (!form || submissionStage(form, submission) !== "company") return false;
     const sections = splitSignerSections(companyFields(form));
     if (!sections.some(sectionSigner)) return true;
     return sections.some((sec) => !isSignerSectionComplete(sec, submission.responses) && canSignSection(sec, me) && isSectionsTurn(sec, sections, submission.responses));
@@ -497,6 +499,48 @@ export function CustomFormsPanel() {
   // ── Signing link — /complete-form/<id>, sent to whoever signs for the
   // company (e.g. the CEO) so they sign without opening HR Paperworks. ──
   const [copiedSignId, setCopiedSignId] = useState<string | null>(null);
+  // ── Company signs first (migration 0536) — HR starts a copy for one
+  // person; the company signer signs first from the signing link, then the
+  // person signs from their own no-login link (/sign-form/<id>?t=…). ──
+  const [signFirstForm, setSignFirstForm] = useState<CustomForm | null>(null);
+  const [signFirstName, setSignFirstName] = useState("");
+  const [signFirstBusy, setSignFirstBusy] = useState(false);
+  const [signFirstError, setSignFirstError] = useState<string | null>(null);
+  const [signFirstStarted, setSignFirstStarted] = useState<CustomFormSubmission | null>(null);
+  const [copiedLinkKey, setCopiedLinkKey] = useState<string | null>(null);
+  const openSignFirst = (form: CustomForm) => {
+    setSignFirstForm(form);
+    setSignFirstName(formPersonName(form));
+    setSignFirstError(null);
+    setSignFirstStarted(null);
+  };
+  const copyText = (key: string, text: string) => {
+    void navigator.clipboard.writeText(text);
+    setCopiedLinkKey(key);
+    setTimeout(() => setCopiedLinkKey((k) => (k === key ? null : k)), 1500);
+  };
+  const handleStartSignFirst = async () => {
+    const form = signFirstForm;
+    if (!form) return;
+    setSignFirstBusy(true);
+    setSignFirstError(null);
+    try {
+      const started = await startCompanyFirstSubmission({
+        formId: form.id,
+        formTitle: form.title,
+        personName: signFirstName.trim() || null,
+        responses: personPresetAnswers(form),
+        personToken: personStepNeeded(form) ? newPersonToken() : null,
+      });
+      setSubmissions((prev) => [started, ...prev]);
+      setSignFirstStarted(started);
+      copyText(`sign:${started.id}`, `${getAppUrl()}/complete-form/${started.id}`);
+    } catch (err) {
+      setSignFirstError(err instanceof Error ? err.message : String((err as { message?: string })?.message ?? err));
+    } finally {
+      setSignFirstBusy(false);
+    }
+  };
   // ── View — who has signed a form's submissions (CustomFormSignersModal). ──
   const [viewingSignersFormId, setViewingSignersFormId] = useState<string | null>(null);
   const copySigningLink = (submission: CustomFormSubmission) => {
@@ -673,6 +717,11 @@ export function CustomFormsPanel() {
                             <Switch checked={f.driveUploadEnabled} onCheckedChange={(checked) => void handleToggleDriveUpload(f, checked)} />
                           </div>
                         )}
+                        {f.status === "published" && companyFields(f).length > 0 && (
+                          <button type="button" onClick={() => openSignFirst(f)} title={`Start this form for one person with ${companySignerLabel(f)} signing first — you get a link to send to them, then a link for the person`} className="btn text-[10px] px-2 py-1 flex items-center gap-1">
+                            <PenLine className="h-3 w-3" /> Sign first
+                          </button>
+                        )}
                         <button type="button" onClick={() => setViewingSignersFormId(f.id)} title="Who has signed this form" className="btn text-[10px] px-2 py-1 flex items-center gap-1">
                           <Eye className="h-3 w-3" /> View
                         </button>
@@ -779,9 +828,14 @@ export function CustomFormsPanel() {
                         <option value="reviewed">Reviewed</option>
                         <option value="archived">Archived</option>
                       </select>
-                      {isAwaitingCompany(formsById.get(s.formId), s) && (
-                        <span className="block mt-1 text-[10px] font-semibold text-orange-300" title="The company's part (e.g. Authorized Representative signature) isn't filled in yet — use Complete.">
-                          Awaiting company signature{pendingSignerNames(formsById.get(s.formId), s) ? ` — ${pendingSignerNames(formsById.get(s.formId), s)}` : ""}
+                      {submissionStage(formsById.get(s.formId), s) === "company" && (
+                        <span className="block mt-1 text-[10px] font-semibold text-orange-300" title={s.companyFirst ? "Started by HR — the company signs first, then the person" : "The company's part (e.g. Authorized Representative signature) isn't filled in yet — use Complete."}>
+                          Awaiting company signature{pendingSignerNames(formsById.get(s.formId), s) ? ` — ${pendingSignerNames(formsById.get(s.formId), s)}` : ""}{s.companyFirst && s.personToken ? " (signs first)" : ""}
+                        </span>
+                      )}
+                      {submissionStage(formsById.get(s.formId), s) === "person" && (
+                        <span className="block mt-1 text-[10px] font-semibold text-orange-300" title="The company has signed — send the person their link">
+                          Waiting for {s.submitterName || "the person"} to sign
                         </span>
                       )}
                     </td>
@@ -792,7 +846,12 @@ export function CustomFormsPanel() {
                             <PenLine className="h-3 w-3" /> Complete
                           </button>
                         )}
-                        {isAwaitingCompany(formsById.get(s.formId), s) && (
+                        {awaitingPerson(s) && personSignPath(s) && (
+                          <button type="button" onClick={() => copyText(`person:${s.id}`, `${getAppUrl()}${personSignPath(s)}`)} className="btn text-xs px-2.5 py-1.5 flex items-center gap-1" title={`Copy ${s.submitterName || "the person"}'s own link — no login needed; it opens for them once the company has signed`}>
+                            {copiedLinkKey === `person:${s.id}` ? <><CheckCircle2 className="h-3 w-3 text-green-400" /> Copied</> : <><Link2 className="h-3 w-3" /> Copy link for {(s.submitterName || "person").split(" ")[0]}</>}
+                          </button>
+                        )}
+                        {submissionStage(formsById.get(s.formId), s) === "company" && (
                           <button type="button" onClick={() => copySigningLink(s)} className="btn text-xs px-2.5 py-1.5 flex items-center gap-1" title="Copy a link to send to whoever signs for the company (e.g. the CEO) — they sign their part from it, logged in, without opening HR Paperworks">
                             {copiedSignId === s.id ? <><CheckCircle2 className="h-3 w-3 text-green-400" /> Copied</> : <><Link2 className="h-3 w-3" /> Copy signing link</>}
                           </button>
@@ -878,7 +937,7 @@ export function CustomFormsPanel() {
                 <div>
                   <h3 className="font-semibold text-sm">{live.submitterName || "Someone"} — {live.formTitle || "Submission"}</h3>
                   <p className="text-[10px] text-muted-foreground">
-                    {awaiting ? "Awaiting company signature — not final yet" : live.pdfUrl ? "Saved document" : "Not saved yet"}
+                    {submissionStage(formsById.get(live.formId), live) === "person" ? `Company signed — waiting for ${live.submitterName || "the person"} to sign; not final yet` : awaiting ? "Awaiting company signature — not final yet" : live.pdfUrl ? "Saved document" : "Not saved yet"}
                     {live.completedAt ? ` · Completed ${new Date(live.completedAt).toLocaleString()}${live.completedByName ? ` by ${live.completedByName}` : ""}` : ""}
                   </p>
                 </div>
@@ -926,6 +985,73 @@ export function CustomFormsPanel() {
           copiedSigningLinkId={copiedSignId}
         />
       )}
+
+      {/* ── Sign first — start a copy for one person, the company signing before them ── */}
+      {signFirstForm && (() => {
+        const form = signFirstForm;
+        const signers = companySignerLabel(form);
+        const personSigns = personStepNeeded(form);
+        const person = signFirstName.trim() || "the person";
+        const started = signFirstStarted;
+        const personPath = started ? personSignPath(started) : null;
+        return (
+          <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4" onClick={() => setSignFirstForm(null)}>
+            <div className="bg-slate-900 border border-white/10 rounded-lg shadow-2xl w-full max-w-lg flex flex-col" onClick={(e) => e.stopPropagation()}>
+              <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-semibold text-sm">Sign first — {form.title}</h3>
+                  <p className="text-[10px] text-muted-foreground">{signers} signs first{personSigns ? `, then ${person} signs their part from their own link` : `; ${person} has nothing to sign on this form, so it's finished once ${signers} signs`}.</p>
+                </div>
+                <button onClick={() => setSignFirstForm(null)} className="text-muted-foreground hover:text-foreground"><X className="h-4 w-4" /></button>
+              </div>
+              <div className="p-4 space-y-3 text-sm">
+                {!started ? (
+                  <>
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide">Who it's for</label>
+                      <input value={signFirstName} onChange={(e) => setSignFirstName(e.target.value)} placeholder="Person's full name" className="glass-input text-sm py-1.5 px-3 rounded-md" />
+                    </div>
+                    <ol className="list-decimal pl-5 space-y-1 text-xs text-muted-foreground">
+                      <li>You get the signing link for {signers} — send it to them. They sign while logged in to AHS.</li>
+                      {personSigns && <li>Then send {person} their own link (no login needed). It opens for them only after {signers} has signed, with that signature already on it.</li>}
+                      <li>When the last signature is in, it shows as finished under Submissions.</li>
+                    </ol>
+                    {signFirstError && <p className="text-xs text-red-300 bg-red-500/10 border border-red-500/30 rounded-md px-2.5 py-2">{signFirstError}</p>}
+                    <div className="flex justify-end gap-2">
+                      <button type="button" onClick={() => setSignFirstForm(null)} className="btn text-xs px-3 py-1.5">Cancel</button>
+                      <button type="button" onClick={() => void handleStartSignFirst()} disabled={signFirstBusy || !signFirstName.trim()} className="btn text-xs px-3 py-1.5 flex items-center gap-1 bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50">
+                        {signFirstBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <PenLine className="h-3 w-3" />} Start &amp; copy {signers}'s link
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <p className="text-xs text-green-300">Started for {started.submitterName || person}. It's in Submissions as "Awaiting company signature".</p>
+                    <div className="rounded-md border border-white/10 p-3 space-y-1.5">
+                      <p className="text-xs font-semibold">1. Send to {signers}</p>
+                      <button type="button" onClick={() => copyText(`sign:${started.id}`, `${getAppUrl()}/complete-form/${started.id}`)} className="btn text-xs px-2.5 py-1.5 flex items-center gap-1">
+                        {copiedLinkKey === `sign:${started.id}` ? <><CheckCircle2 className="h-3 w-3 text-green-400" /> Copied</> : <><Link2 className="h-3 w-3" /> Copy signing link for {signers}</>}
+                      </button>
+                    </div>
+                    {personPath && (
+                      <div className="rounded-md border border-white/10 p-3 space-y-1.5">
+                        <p className="text-xs font-semibold">2. Then send to {started.submitterName || person}</p>
+                        <p className="text-[10px] text-muted-foreground">Works after {signers} has signed. It's also on the submission ("Copy link for …"), and {signers} sees it right after signing.</p>
+                        <button type="button" onClick={() => copyText(`person:${started.id}`, `${getAppUrl()}${personPath}`)} className="btn text-xs px-2.5 py-1.5 flex items-center gap-1">
+                          {copiedLinkKey === `person:${started.id}` ? <><CheckCircle2 className="h-3 w-3 text-green-400" /> Copied</> : <><Link2 className="h-3 w-3" /> Copy link for {started.submitterName || person}</>}
+                        </button>
+                      </div>
+                    )}
+                    <div className="flex justify-end">
+                      <button type="button" onClick={() => setSignFirstForm(null)} className="btn text-xs px-3 py-1.5">Done</button>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* ── Complete — the company's part of a two-party form ── */}
       {completing && (() => {

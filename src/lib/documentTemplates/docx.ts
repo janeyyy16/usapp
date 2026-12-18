@@ -12,7 +12,9 @@ import {
 } from "docx";
 import { ELEMENT_REGISTRY, type CustomFormField } from "@/lib/formElements";
 import type { CustomForm, CustomFormResponseValue, CustomFormSubmission } from "@/lib/supabase/customForms";
-import { DISPLAY_TYPES, HEADING_SIZES, SKIPPED_IN_DOCUMENT, fillDisplayHtml, formatFieldValue, hasOwnLetterhead, loadDocumentLogo, toDataUrl } from "./generate";
+import { DISPLAY_TYPES, HEADING_SIZES, SKIPPED_IN_DOCUMENT, fillDisplayHtml, formatFieldValue, hasOwnLetterhead, loadDocumentLogo, signatureNamesForDocument, toDataUrl } from "./generate";
+import { fitInside, pngSize, trimSignatureDataUrl } from "@/lib/signatureInk";
+import { signatureOverNameCaption } from "@/lib/signatureName";
 
 const INK = "111827";
 const MUTED = "4B5563";
@@ -144,15 +146,43 @@ function displayParagraphs(field: CustomFormField, valuesByName: Record<string, 
     .map((p) => new Paragraph({ alignment, spacing: { after: 120 }, children: fillTokens(p, valuesByName, fieldsByName).split("\n").map((line, i) => new TextRun({ text: line, break: i > 0 ? 1 : undefined, size, color })) }));
 }
 
-/** One answer cell: the value (or signature image) on a line, its label underneath. */
-async function answerCell(field: CustomFormField, value: CustomFormResponseValue | undefined, width: number): Promise<TableCell> {
+/** A signature (cropped, up to 180×60) or the blank signing space — null for a file that isn't an image. */
+async function signatureImageRun(value: CustomFormResponseValue | undefined): Promise<ImageRun | null> {
+  if (!isFileValue(value)) return null;
+  const dataUrl = await trimSignatureDataUrl(await toDataUrl(value.url));
+  const bytes = await dataUrlToBytes(dataUrl);
+  const size = pngSize(bytes);
+  return new ImageRun({ type: "png", data: bytes, transformation: size ? fitInside(size.width, size.height, 180, 60) : { width: 180, height: 60 } });
+}
+
+/** One answer cell: the value (or signature image) on a line, its label underneath — a signature with a printed name goes over that name, like the PDF. */
+async function answerCell(field: CustomFormField, value: CustomFormResponseValue | undefined, width: number, printedName?: string): Promise<TableCell> {
+  if (field.type === "signature" && printedName) {
+    const image = await signatureImageRun(value);
+    return new TableCell({
+      width: { size: width, type: WidthType.PERCENTAGE },
+      borders: NO_CELL_BORDERS,
+      verticalAlign: VerticalAlign.BOTTOM,
+      margins: { top: 0, bottom: 0, left: 0, right: 280 },
+      children: [
+        new Paragraph({ alignment: AlignmentType.CENTER, spacing: image ? { after: 0 } : { before: 600, after: 0 }, children: image ? [image] : [] }),
+        new Paragraph({ alignment: AlignmentType.CENTER, border: SIGN_LINE, children: [new TextRun({ text: printedName.toUpperCase(), bold: true, size: BODY, color: INK })] }),
+        new Paragraph({ alignment: AlignmentType.CENTER, spacing: { before: 40, after: 160 }, children: [new TextRun({ text: signatureOverNameCaption(field.label), size: 18, color: MUTED })] }),
+      ],
+    });
+  }
   let line: Paragraph;
   if (ELEMENT_REGISTRY[field.type]?.isFileField && isFileValue(value)) {
     const mime = value.mimeType || (value.url.startsWith("data:image/png") ? "image/png" : "");
     const kind = /png/i.test(mime) || field.type === "signature" ? "png" : /jpe?g/i.test(mime) ? "jpg" : null;
     if (kind) {
-      const bytes = await dataUrlToBytes(await toDataUrl(value.url));
-      line = new Paragraph({ border: SIGN_LINE, children: [new ImageRun({ type: kind, data: bytes, transformation: field.type === "signature" ? { width: 180, height: 60 } : { width: 160, height: 120 } })] });
+      // A signature cropped to its ink and kept in its own shape (up to 180×60) on the signing line, like the PDF — src/lib/signatureInk.ts.
+      const isSignature = field.type === "signature";
+      const dataUrl = isSignature ? await trimSignatureDataUrl(await toDataUrl(value.url)) : await toDataUrl(value.url);
+      const bytes = await dataUrlToBytes(dataUrl);
+      const size = isSignature ? pngSize(bytes) : null;
+      const transformation = isSignature ? (size ? fitInside(size.width, size.height, 180, 60) : { width: 180, height: 60 }) : { width: 160, height: 120 };
+      line = new Paragraph({ border: SIGN_LINE, children: [new ImageRun({ type: kind, data: bytes, transformation })] });
     } else {
       line = new Paragraph({ border: SIGN_LINE, children: [new TextRun({ text: value.fileName || "Attachment", size: BODY, color: INK })] });
     }
@@ -177,7 +207,9 @@ export async function generateSubmissionDocx(form: Pick<CustomForm, "title" | "f
     valuesByName[f.name] = submission.responses[f.id] ?? null;
     fieldsByName[f.name] = f;
   }
-  const fields = form.fields.filter((f) => !f.hidden && !SKIPPED_IN_DOCUMENT.has(f.type));
+  // A signature's printed name goes under it (signature over printed name), so its Name field isn't a line of its own.
+  const signatureNames = signatureNamesForDocument(form.fields, submission.responses);
+  const fields = form.fields.filter((f) => !f.hidden && !SKIPPED_IN_DOCUMENT.has(f.type) && !signatureNames.printedNameIds.has(f.id));
   const body: (Paragraph | Table)[] = [];
 
   const logo = hasOwnLetterhead(fields) ? "" : await loadDocumentLogo();
@@ -191,7 +223,7 @@ export async function generateSubmissionDocx(form: Pick<CustomForm, "title" | "f
   const flushRow = async () => {
     if (row.length === 0) return;
     const used = row.reduce((sum, r) => sum + r.width, 0);
-    const cells = await Promise.all(row.map((r) => answerCell(r.field, valuesByName[r.field.name], r.width)));
+    const cells = await Promise.all(row.map((r) => answerCell(r.field, valuesByName[r.field.name], r.width, signatureNames.namesBySignature.get(r.field.name))));
     if (used < 100) cells.push(new TableCell({ width: { size: 100 - used, type: WidthType.PERCENTAGE }, borders: NO_CELL_BORDERS, children: [new Paragraph({ children: [] })] }));
     body.push(new Table({ width: { size: 100, type: WidthType.PERCENTAGE }, borders: NO_TABLE_BORDERS, rows: [new TableRow({ children: cells })] }));
     row = [];

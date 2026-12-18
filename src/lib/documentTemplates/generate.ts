@@ -13,6 +13,8 @@ import { formatDocumentDate, normalizeDocumentBlock, pinnedBlockStyle, PAGE_CONT
 import type { CustomForm, CustomFormResponseValue, CustomFormSubmission } from "@/lib/supabase/customForms";
 import { ELEMENT_REGISTRY, type CustomFormField } from "@/lib/formElements";
 import { captureHtmlPagesToPdfBlob, captureHtmlToPdfBlob, loadAssetDataUrl } from "@/lib/pdfCapture";
+import { trimSignatureBytes, trimSignatureDataUrl } from "@/lib/signatureInk";
+import { printedNameFields, printedNameText, signatureOverNameCaption } from "@/lib/signatureName";
 import type { CSSProperties } from "react";
 
 function escapeHtml(s: string): string {
@@ -274,7 +276,10 @@ export async function renderDocumentTemplateHtml(template: DocumentTemplate, for
   const dataUrlByUrl = new Map<string, string>(await Promise.all(imageUrls.map(async (url) => [url, await toDataUrl(url)] as const)));
   const resolvedBlocks = normalizedBlocks.map((b) => (b.type === "image" && b.imageUrl ? { ...b, imageUrl: dataUrlByUrl.get(b.imageUrl) ?? b.imageUrl } : b));
   for (const [name, value] of Object.entries(valuesByName)) {
-    if (isFileValue(value)) valuesByName[name] = { ...value, url: dataUrlByUrl.get(value.url) ?? value.url };
+    if (!isFileValue(value)) continue;
+    const url = dataUrlByUrl.get(value.url) ?? value.url;
+    // A signature cropped to its ink, so it sits where the template puts it instead of floating in its old box (src/lib/signatureInk.ts).
+    valuesByName[name] = { ...value, url: fieldsByName[name]?.type === "signature" ? await trimSignatureDataUrl(url) : url };
   }
 
   const flowHtml = resolvedBlocks.filter((b) => !b.position).map((b) => renderBlock(b, valuesByName, fieldsByName, submission.submittedAt)).join("\n");
@@ -315,7 +320,9 @@ export async function generateStampedSourcePdf(sourcePdf: NonNullable<DocumentTe
     const page = doc.getPage(stamp.page - 1);
     const bottom = page.getHeight() - stamp.y - stamp.height;
     if (typeof value === "object" && !Array.isArray(value) && "url" in value) {
-      const bytes = await fetchStorageBytes((value as { url: string }).url);
+      let bytes = await fetchStorageBytes((value as { url: string }).url);
+      // Cropped to its ink first, so the signature itself (not its empty box) fills the stamp, bottom left on the line.
+      if (field.type === "signature") bytes = await trimSignatureBytes(bytes, bytes[0] === 0x89 && bytes[1] === 0x50 ? "image/png" : "image/jpeg");
       const isPng = bytes[0] === 0x89 && bytes[1] === 0x50;
       const image = isPng ? await doc.embedPng(bytes) : await doc.embedJpg(bytes);
       const scale = Math.min(stamp.width / image.width, stamp.height / image.height);
@@ -356,6 +363,12 @@ const AUTO_DOC_STYLES = `
 .doc-sig-img { height: 54px; position: relative; }
 .doc-sig-img img { position: absolute; left: 0; bottom: 0; max-height: 54px; max-width: 100%; }
 .doc-line { border-top: 1px solid #111827; margin-top: 2px; }
+/* Signature over printed name: the name centered on the signing line, the signature centered over it. */
+.doc-sig-over { height: 64px; position: relative; }
+.doc-sig-printed { position: absolute; left: 0; right: 0; bottom: 3px; text-align: center; font-size: 12px; font-weight: 700; letter-spacing: 0.3px; }
+.doc-sig-ink { position: absolute; left: 0; right: 0; bottom: 7px; text-align: center; line-height: 0; }
+.doc-sig-ink img { display: inline-block; max-height: 56px; max-width: 92%; }
+.doc-under.center { text-align: center; }
 .doc-under { font-size: 11px; color: #374151; margin-top: 3px; }
 .doc-footer { position: absolute; left: 0; right: 0; bottom: 34px; text-align: center; font-size: 10px; color: #6b7280; }
 `;
@@ -375,11 +388,42 @@ function renderAnswerHtml(field: CustomFormField, value: CustomFormResponseValue
   return `<div class="doc-ans-value">${text ? escapeHtml(text) : "&nbsp;"}</div><div class="doc-line"></div><div class="doc-under">${label}</div>`;
 }
 
-/** The form itself laid out as a document, in field order: its own headings and paragraphs as written, every answer, signatures on signing lines. */
-function buildAutoDocumentBlocks(form: Pick<CustomForm, "title" | "fields">, valuesByName: Record<string, CustomFormResponseValue>, fieldsByName: Record<string, CustomFormField>, logoDataUrl: string): string[] {
+/** A signature over its printed name: the name (capitals) centered on the signing line, the signature centered over it, "Signature over Printed Name" under the line. */
+function renderSignatureOverNameHtml(field: CustomFormField, value: CustomFormResponseValue | undefined, printedName: string): string {
+  const img = isFileValue(value) ? `<div class="doc-sig-ink"><img src="${value.url}" /></div>` : "";
+  return `<div class="doc-sig-over"><div class="doc-sig-printed">${escapeHtml(printedName.toUpperCase())}</div>${img}</div><div class="doc-line"></div><div class="doc-under center">${escapeHtml(signatureOverNameCaption(field.label))}</div>`;
+}
+
+/**
+ * Each signature's printed name (by the signature's field name) and the Name
+ * fields that become those printed names — on the document they're printed
+ * under their signature, so they aren't repeated as a line of their own.
+ */
+export function signatureNamesForDocument(fields: CustomFormField[], responses: Record<string, CustomFormResponseValue>): { namesBySignature: Map<string, string>; printedNameIds: Set<string> } {
+  const namesBySignature = new Map<string, string>();
+  const printedNameIds = new Set<string>();
+  const byId = new Map(fields.map((f) => [f.id, f]));
+  for (const [sigId, nameField] of printedNameFields(fields)) {
+    const sig = byId.get(sigId);
+    const text = printedNameText(nameField, responses[nameField.id]);
+    if (!sig || sig.hidden || !text) continue;
+    namesBySignature.set(sig.name, text);
+    printedNameIds.add(nameField.id);
+  }
+  return { namesBySignature, printedNameIds };
+}
+
+/** The form itself laid out as a document, in field order: its own headings and paragraphs as written, every answer, signatures on signing lines (over the signer's printed name when the form has one). */
+function buildAutoDocumentBlocks(
+  form: Pick<CustomForm, "title" | "fields">,
+  valuesByName: Record<string, CustomFormResponseValue>,
+  fieldsByName: Record<string, CustomFormField>,
+  logoDataUrl: string,
+  signatureNames: { namesBySignature: Map<string, string>; printedNameIds: Set<string> } = { namesBySignature: new Map(), printedNameIds: new Set() }
+): string[] {
   const blocks: string[] = [];
   if (logoDataUrl) blocks.push(`<div class="doc-blk full text" style="width:100%;text-align:center;"><img src="${logoDataUrl}" style="width:100px;height:100px;" /></div>`);
-  const fields = form.fields.filter((f) => !f.hidden && !SKIPPED_IN_DOCUMENT.has(f.type));
+  const fields = form.fields.filter((f) => !f.hidden && !SKIPPED_IN_DOCUMENT.has(f.type) && !signatureNames.printedNameIds.has(f.id));
   if (!fields.some((f) => f.type === "heading")) {
     blocks.push(`<div class="doc-blk full" style="width:100%;font-size:16px;font-weight:700;text-align:center;">${escapeHtml(form.title)}</div>`);
   }
@@ -404,7 +448,9 @@ function buildAutoDocumentBlocks(form: Pick<CustomForm, "title" | "fields">, val
       continue;
     }
     const width = field.width ?? 100;
-    blocks.push(`<div class="doc-blk${width >= 100 ? " full" : ""}" style="width:${width}%;">${renderAnswerHtml(field, valuesByName[field.name])}</div>`);
+    const printedName = field.type === "signature" ? signatureNames.namesBySignature.get(field.name) : undefined;
+    const answer = printedName ? renderSignatureOverNameHtml(field, valuesByName[field.name], printedName) : renderAnswerHtml(field, valuesByName[field.name]);
+    blocks.push(`<div class="doc-blk${width >= 100 ? " full" : ""}" style="width:${width}%;">${answer}</div>`);
   }
   return blocks;
 }
@@ -497,14 +543,18 @@ export async function generateAutoDocumentPdf(form: Pick<CustomForm, "title" | "
     valuesByName[f.name] = submission.responses[f.id] ?? null;
     fieldsByName[f.name] = f;
   }
-  // Signatures/uploads inlined as data: URLs — see toDataUrl.
+  // Signatures/uploads inlined as data: URLs — see toDataUrl. A signature is
+  // also cropped to its ink, so it sits on its own signing line, left-aligned
+  // (src/lib/signatureInk.ts) — not wherever it was in the signing box.
   for (const [name, value] of Object.entries(valuesByName)) {
-    if (isFileValue(value)) valuesByName[name] = { ...value, url: await toDataUrl(value.url) };
+    if (!isFileValue(value)) continue;
+    const url = await toDataUrl(value.url);
+    valuesByName[name] = { ...value, url: fieldsByName[name]?.type === "signature" ? await trimSignatureDataUrl(url) : url };
   }
   // Image elements inlined the same way, so the capture never waits on a remote request.
   const fields = await Promise.all(form.fields.map(async (f) => (f.type === "image" && f.config?.url ? { ...f, config: { ...f.config, url: await toDataUrl(String(f.config.url)) } } : f)));
   const logo = hasOwnLetterhead(fields) ? "" : await loadDocumentLogo();
-  const pages = await paginateBlocks(buildAutoDocumentBlocks({ ...form, fields }, valuesByName, fieldsByName, logo));
+  const pages = await paginateBlocks(buildAutoDocumentBlocks({ ...form, fields }, valuesByName, fieldsByName, logo, signatureNamesForDocument(form.fields, submission.responses)));
   const pageHtml = pages.map(
     (items, i) => `<div class="doc-page"><div class="doc-flow">${items.join("")}</div>${pages.length > 1 ? `<div class="doc-footer">Page ${i + 1} of ${pages.length}</div>` : ""}</div>`
   );

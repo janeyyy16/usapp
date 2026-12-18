@@ -16,6 +16,7 @@ import { submissionDocumentFileName } from "@/lib/documentTemplates/saveDocument
 import { uploadCustomFormFile } from "@/lib/firebase/storage";
 import { saveSubmissionDocument } from "@/lib/documentTemplates/saveDocument";
 import { inSigningOrder, isSignerSectionComplete, signerSectionName, splitSignerSections } from "@/lib/customFormSections";
+import { awaitingPerson, personSignPath } from "@/lib/customFormCompanyFirst";
 import {
   companyFields, completeCustomFormSubmission, saveCustomFormCompanyPart,
   type CustomForm, type CustomFormResponseValue, type CustomFormSubmission,
@@ -54,16 +55,20 @@ export async function notifyCustomFormSigned(args: {
   part?: string;
   waitingOn: string[];
   pdfUrl?: string | null;
+  /** The next signer's link when it isn't the company signing link — e.g. the person's own no-login link once the company has signed first. */
+  nextLink?: { label: string; url: string };
 }): Promise<void> {
   try {
-    const { form, submission, signerProfileId, signerName, part, waitingOn, pdfUrl } = args;
+    const { form, submission, signerProfileId, signerName, part, waitingOn, pdfUrl, nextLink } = args;
     // "<title> for <person>" — just the title when it already names them (e.g. "… — Yujung (Chris) Yong").
     const formTitle = submission.formTitle || form.title;
     const who = submission.submitterName || "someone";
     const title = submission.submitterName && formTitle.includes(submission.submitterName) ? formTitle : `${formTitle} for ${who}`;
     const signed = part ? `${signerName} signed the ${part} part` : `${signerName} signed it`;
     const body = waitingOn.length
-      ? `📄 ${title}: ${signed}. Still waiting on: ${waitingOn.join(", ")} — signing link: [Open to sign](${getAppUrl()}/complete-form/${submission.id})`
+      ? nextLink
+        ? `📄 ${title}: ${signed}. Still waiting on: ${waitingOn.join(", ")} — send them their link: [${nextLink.label}](${nextLink.url})`
+        : `📄 ${title}: ${signed}. Still waiting on: ${waitingOn.join(", ")} — signing link: [Open to sign](${getAppUrl()}/complete-form/${submission.id})`
       : pdfUrl
         ? `📄 ${title} has been signed by everyone: [${submissionDocumentFileName(form, submission)}](${pdfUrl})`
         : `📄 ${title} has been signed by everyone.`;
@@ -106,11 +111,18 @@ export async function saveCompanyPart(
   const part = sections.length > 1
     ? sections.filter((s) => !isSignerSectionComplete(s, submission.responses) && isSignerSectionComplete(s, responses)).map(signerSectionName).join(", ") || undefined
     : undefined;
-  if (waitingOn.length) {
+  // Company signs first (migration 0536): the person signs after every company
+  // part is in, from their own link — so it isn't complete yet.
+  const personPending = awaitingPerson(submission);
+  if (waitingOn.length || personPending) {
     await saveCustomFormCompanyPart(submission.id, responses);
     const saved = { ...submission, responses };
-    void notifyCustomFormSigned({ form, submission: saved, signerProfileId: completedBy, signerName, part, waitingOn });
-    return { submission: saved, waitingOn, documentError: false };
+    const personName = submission.submitterName || "the person";
+    const allWaiting = personPending ? [...waitingOn, personName] : waitingOn;
+    const personPath = personSignPath(submission);
+    const nextLink = !waitingOn.length && personPath ? { label: `Link for ${personName}`, url: `${getAppUrl()}${personPath}` } : undefined;
+    void notifyCustomFormSigned({ form, submission: saved, signerProfileId: completedBy, signerName, part, waitingOn: allWaiting, nextLink });
+    return { submission: saved, waitingOn: allWaiting, documentError: false };
   }
 
   await completeCustomFormSubmission(submission.id, responses, completedBy);

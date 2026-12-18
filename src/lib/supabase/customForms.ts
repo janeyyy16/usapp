@@ -76,6 +76,12 @@ export interface CustomFormSubmission {
   /** When HR filled in the form's "Filled in by: Company" fields (e.g. the Authorized Representative's signature). */
   completedAt: string | null;
   completedByName: string | null;
+  /** Started by the company — the company signs first, then the person (migration 0536). */
+  companyFirst: boolean;
+  /** Secret for the person's no-login link /sign-form/<id>?t=<token> — null when the person has nothing to sign. */
+  personToken: string | null;
+  /** When the person signed their part from that link. */
+  personSignedAt: string | null;
 }
 
 const FORM_SELECT = "id, company_id, title, description, access, status, public_slug, fields, document_template, drive_upload_enabled, notify_firebase_uids, discord_webhook_url, created_by, created_at, updated_at";
@@ -223,11 +229,20 @@ export async function deleteCustomForm(id: string): Promise<void> {
 
 const SUBMISSION_SELECT_BASE =
   "id, company_id, form_id, form_title, submitter_name, responses, status, submitted_at, created_at, reviewed_by, reviewed_at, deleted_at, reviewer:reviewed_by (display_name, username)";
-const SUBMISSION_SELECT = `${SUBMISSION_SELECT_BASE}, pdf_url, pdf_generated_at, completed_at, completer:completed_by (display_name, username)`;
+const SUBMISSION_SELECT_0368 = `${SUBMISSION_SELECT_BASE}, pdf_url, pdf_generated_at, completed_at, completer:completed_by (display_name, username)`;
+const SUBMISSION_SELECT = `${SUBMISSION_SELECT_0368}, company_first, person_token, person_signed_at`;
 
 /** Postgres 42703 / PostgREST PGRST204 — migration 0368's columns aren't there yet; fall back to the base columns so the tab still loads. */
 function isMissingColumnError(error: { code?: string } | null): boolean {
   return error?.code === "42703" || error?.code === "PGRST204";
+}
+
+/** Newest columns first, then without 0536's, then without 0368's — so the tab loads whichever migrations have run. */
+async function selectSubmissions<T>(run: (cols: string) => PromiseLike<{ data: T; error: any }>): Promise<{ data: T; error: any }> {
+  let result = await run(SUBMISSION_SELECT);
+  if (isMissingColumnError(result.error)) result = await run(SUBMISSION_SELECT_0368);
+  if (isMissingColumnError(result.error)) result = await run(SUBMISSION_SELECT_BASE);
+  return result;
 }
 
 function submissionFromRow(r: any): CustomFormSubmission {
@@ -249,6 +264,9 @@ function submissionFromRow(r: any): CustomFormSubmission {
     pdfGeneratedAt: r.pdf_generated_at ?? null,
     completedAt: r.completed_at ?? null,
     completedByName: r.completer?.display_name || r.completer?.username || null,
+    companyFirst: !!r.company_first,
+    personToken: r.person_token ?? null,
+    personSignedAt: r.person_signed_at ?? null,
   };
 }
 
@@ -276,8 +294,7 @@ export async function getCustomFormSubmissions(): Promise<CustomFormSubmission[]
         .is("deleted_at", null)
         .order("submitted_at", { ascending: false })
         .range(from, from + PAGE_SIZE - 1);
-    let { data, error } = await query(SUBMISSION_SELECT);
-    if (isMissingColumnError(error)) ({ data, error } = await query(SUBMISSION_SELECT_BASE));
+    const { data, error } = await selectSubmissions(query);
     if (error) throw error;
     all.push(...(data ?? []).map(submissionFromRow));
     if (!data || data.length < PAGE_SIZE) break;
@@ -288,8 +305,7 @@ export async function getCustomFormSubmissions(): Promise<CustomFormSubmission[]
 /** One submission (not deleted), e.g. for a signer's direct /complete-form/<id> link — null if it's gone or not this company's. */
 export async function getCustomFormSubmission(id: string): Promise<CustomFormSubmission | null> {
   const query = (cols: string) => supabase.from("hr_custom_form_submissions").select(cols).eq("id", id).is("deleted_at", null).maybeSingle();
-  let { data, error } = await query(SUBMISSION_SELECT);
-  if (isMissingColumnError(error)) ({ data, error } = await query(SUBMISSION_SELECT_BASE));
+  const { data, error } = await selectSubmissions(query);
   if (error) throw error;
   return data ? submissionFromRow(data) : null;
 }
@@ -299,8 +315,7 @@ export async function getDeletedCustomFormSubmissions(): Promise<CustomFormSubmi
   const cutoff = new Date(Date.now() - RESTORE_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
   const query = (cols: string) =>
     supabase.from("hr_custom_form_submissions").select(cols).not("deleted_at", "is", null).gte("deleted_at", cutoff).order("deleted_at", { ascending: false });
-  let { data, error } = await query(SUBMISSION_SELECT);
-  if (isMissingColumnError(error)) ({ data, error } = await query(SUBMISSION_SELECT_BASE));
+  const { data, error } = await selectSubmissions(query);
   if (error) throw error;
   return (data ?? []).map(submissionFromRow);
 }
@@ -418,15 +433,52 @@ export async function saveCustomFormSubmissionPdf(id: string, pdfUrl: string): P
 /** HR's half of a two-party form: merges the company fields' answers into the submission and stamps who completed it. */
 /** One signer's part of a form with several company signers (see customFormSections.ts) — saved, but the submission isn't complete until the last part is in. */
 export async function saveCustomFormCompanyPart(id: string, responses: Record<string, CustomFormResponseValue>): Promise<void> {
-  const { error } = await supabase.from("hr_custom_form_submissions").update({ responses }).eq("id", id);
+  const { data, error } = await supabase.from("hr_custom_form_submissions").update({ responses }).eq("id", id).select("id");
   if (error) throw error;
+  // An update the database quietly refuses (no permission) comes back with no rows and no error — say so instead of "Signed".
+  if (!data?.length) throw new Error("Your signature wasn't saved — this account can't update this document. Ask HR to check it.");
 }
 
 export async function completeCustomFormSubmission(id: string, responses: Record<string, CustomFormResponseValue>, completedBy: string): Promise<void> {
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from("hr_custom_form_submissions")
     .update({ responses, completed_at: new Date().toISOString(), completed_by: completedBy })
-    .eq("id", id);
+    .eq("id", id)
+    .select("id");
   if (isMissingColumnError(error)) throw new Error("Completing submissions needs migration 0368 in Supabase — run it, then try again.");
   if (error) throw error;
+  if (!data?.length) throw new Error("Your signature wasn't saved — this account can't update this document. Ask HR to check it.");
+}
+
+/**
+ * "Company signs first": a copy of the form for one person, started by the
+ * company before that person fills anything in (migration 0536). The
+ * company signer signs it from /complete-form/<id>; then — when the person
+ * has something to sign (personToken set) — the person signs from
+ * /sign-form/<id>?t=<personToken>, which completes it. The person's preset
+ * answers (e.g. their printed name) are saved now, so a form the person
+ * doesn't sign still has them on the finished document.
+ */
+export async function startCompanyFirstSubmission(input: {
+  formId: string;
+  formTitle: string;
+  personName: string | null;
+  responses: Record<string, CustomFormResponseValue>;
+  personToken: string | null;
+}): Promise<CustomFormSubmission> {
+  const { data, error } = await supabase
+    .from("hr_custom_form_submissions")
+    .insert({
+      form_id: input.formId,
+      form_title: input.formTitle,
+      submitter_name: input.personName,
+      responses: input.responses,
+      company_first: true,
+      person_token: input.personToken,
+    })
+    .select(SUBMISSION_SELECT)
+    .single();
+  if (isMissingColumnError(error)) throw new Error("Company-signs-first needs migration 0536 in Supabase — run it, then try again.");
+  if (error) throw error;
+  return submissionFromRow(data);
 }

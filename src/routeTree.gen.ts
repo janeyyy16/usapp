@@ -36,6 +36,7 @@ import { Route as SignPromotionExternalDocIdRouteImport } from './routes/sign-pr
 import { Route as SignNdaFormDocIdRouteImport } from './routes/sign-nda-form.$docId'
 import { Route as SignNdaExternalDocIdRouteImport } from './routes/sign-nda-external.$docId'
 import { Route as SignManagerReviewDocIdRouteImport } from './routes/sign-manager-review.$docId'
+import { Route as SignFormSubmissionIdRouteImport } from './routes/sign-form.$submissionId'
 import { Route as SignExternalDocIdRouteImport } from './routes/sign-external.$docId'
 import { Route as SignDocumentDocIdRouteImport } from './routes/sign-document.$docId'
 import { Route as SignContractorAddendumDocIdRouteImport } from './routes/sign-contractor-addendum.$docId'
@@ -249,6 +250,11 @@ const SignNdaExternalDocIdRoute = SignNdaExternalDocIdRouteImport.update({
 const SignManagerReviewDocIdRoute = SignManagerReviewDocIdRouteImport.update({
   id: '/sign-manager-review/$docId',
   path: '/sign-manager-review/$docId',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SignFormSubmissionIdRoute = SignFormSubmissionIdRouteImport.update({
+  id: '/sign-form/$submissionId',
+  path: '/sign-form/$submissionId',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SignExternalDocIdRoute = SignExternalDocIdRouteImport.update({
@@ -765,6 +771,7 @@ export interface FileRoutesByFullPath {
   '/sign-contractor-addendum/$docId': typeof SignContractorAddendumDocIdRoute
   '/sign-document/$docId': typeof SignDocumentDocIdRoute
   '/sign-external/$docId': typeof SignExternalDocIdRoute
+  '/sign-form/$submissionId': typeof SignFormSubmissionIdRoute
   '/sign-manager-review/$docId': typeof SignManagerReviewDocIdRoute
   '/sign-nda-external/$docId': typeof SignNdaExternalDocIdRoute
   '/sign-nda-form/$docId': typeof SignNdaFormDocIdRoute
@@ -870,6 +877,7 @@ export interface FileRoutesByTo {
   '/sign-contractor-addendum/$docId': typeof SignContractorAddendumDocIdRoute
   '/sign-document/$docId': typeof SignDocumentDocIdRoute
   '/sign-external/$docId': typeof SignExternalDocIdRoute
+  '/sign-form/$submissionId': typeof SignFormSubmissionIdRoute
   '/sign-manager-review/$docId': typeof SignManagerReviewDocIdRoute
   '/sign-nda-external/$docId': typeof SignNdaExternalDocIdRoute
   '/sign-nda-form/$docId': typeof SignNdaFormDocIdRoute
@@ -976,6 +984,7 @@ export interface FileRoutesById {
   '/sign-contractor-addendum/$docId': typeof SignContractorAddendumDocIdRoute
   '/sign-document/$docId': typeof SignDocumentDocIdRoute
   '/sign-external/$docId': typeof SignExternalDocIdRoute
+  '/sign-form/$submissionId': typeof SignFormSubmissionIdRoute
   '/sign-manager-review/$docId': typeof SignManagerReviewDocIdRoute
   '/sign-nda-external/$docId': typeof SignNdaExternalDocIdRoute
   '/sign-nda-form/$docId': typeof SignNdaFormDocIdRoute
@@ -1083,6 +1092,7 @@ export interface FileRouteTypes {
     | '/sign-contractor-addendum/$docId'
     | '/sign-document/$docId'
     | '/sign-external/$docId'
+    | '/sign-form/$submissionId'
     | '/sign-manager-review/$docId'
     | '/sign-nda-external/$docId'
     | '/sign-nda-form/$docId'
@@ -1188,6 +1198,7 @@ export interface FileRouteTypes {
     | '/sign-contractor-addendum/$docId'
     | '/sign-document/$docId'
     | '/sign-external/$docId'
+    | '/sign-form/$submissionId'
     | '/sign-manager-review/$docId'
     | '/sign-nda-external/$docId'
     | '/sign-nda-form/$docId'
@@ -1293,6 +1304,7 @@ export interface FileRouteTypes {
     | '/sign-contractor-addendum/$docId'
     | '/sign-document/$docId'
     | '/sign-external/$docId'
+    | '/sign-form/$submissionId'
     | '/sign-manager-review/$docId'
     | '/sign-nda-external/$docId'
     | '/sign-nda-form/$docId'
@@ -1399,6 +1411,7 @@ export interface RootRouteChildren {
   SignContractorAddendumDocIdRoute: typeof SignContractorAddendumDocIdRoute
   SignDocumentDocIdRoute: typeof SignDocumentDocIdRoute
   SignExternalDocIdRoute: typeof SignExternalDocIdRoute
+  SignFormSubmissionIdRoute: typeof SignFormSubmissionIdRoute
   SignManagerReviewDocIdRoute: typeof SignManagerReviewDocIdRoute
   SignNdaExternalDocIdRoute: typeof SignNdaExternalDocIdRoute
   SignNdaFormDocIdRoute: typeof SignNdaFormDocIdRoute
@@ -1599,6 +1612,13 @@ declare module '@tanstack/react-router' {
       path: '/sign-manager-review/$docId'
       fullPath: '/sign-manager-review/$docId'
       preLoaderRoute: typeof SignManagerReviewDocIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/sign-form/$submissionId': {
+      id: '/sign-form/$submissionId'
+      path: '/sign-form/$submissionId'
+      fullPath: '/sign-form/$submissionId'
+      preLoaderRoute: typeof SignFormSubmissionIdRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/sign-external/$docId': {
@@ -2274,6 +2294,7 @@ const rootRouteChildren: RootRouteChildren = {
   SignContractorAddendumDocIdRoute: SignContractorAddendumDocIdRoute,
   SignDocumentDocIdRoute: SignDocumentDocIdRoute,
   SignExternalDocIdRoute: SignExternalDocIdRoute,
+  SignFormSubmissionIdRoute: SignFormSubmissionIdRoute,
   SignManagerReviewDocIdRoute: SignManagerReviewDocIdRoute,
   SignNdaExternalDocIdRoute: SignNdaExternalDocIdRoute,
   SignNdaFormDocIdRoute: SignNdaFormDocIdRoute,

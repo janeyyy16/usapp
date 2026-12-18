@@ -166,7 +166,8 @@ function RootComponent() {
   const isApplyPage = location.pathname.startsWith("/apply/");
   // No-login page — an anonymous external recipient signing a document has
   // no Firebase session, so the authenticated chrome below can't render.
-  const isSignExternalPage = location.pathname.startsWith("/sign-external/");
+  // Same for a person signing a custom form the company signed first (/sign-form/<id>?t=…, no login).
+  const isSignExternalPage = location.pathname.startsWith("/sign-external/") || location.pathname.startsWith("/sign-form/");
   const hideChrome = isLandingPage || isSuperAdminPage || isMobilePage || isApplyPage || isSignExternalPage;
   // A page file from before the last deploy → reload once to the new version (lib/staleChunkReload.ts).
   useEffect(() => installStaleChunkReload(), []);

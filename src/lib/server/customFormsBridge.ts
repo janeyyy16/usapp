@@ -29,6 +29,10 @@
  *     service-role key (company_id resolved from the form record, never
  *     trusted from the client), and notifies HR the same way the Jotform
  *     webhook does.
+ *  3. GET/POST /api/custom-forms?sign=<submissionId>&t=<token> — public,
+ *     the person's link for a form the company signed first (migration
+ *     0536, see handlePersonSign): GET returns the form + what's signed so
+ *     far; POST saves only the person's own part and completes it.
  *
  * No rate-limiting/CAPTCHA yet — the only bar to entry today is knowing a
  * form's specific published slug. Worth adding if abuse shows up in
@@ -215,6 +219,166 @@ async function writeNotification(env: EnvBag, accessToken: string, uid: string, 
 const FILE_BEARING_TYPES = new Set(["fileUpload", "signature"]);
 const STRUCTURAL_TYPES = new Set(["heading", "paragraph", "divider", "image", "sectionCollapse", "pageBreak", "submitButton"]);
 
+// ---------- "Company signs first" — the person's no-login link (migration 0536) ----------
+// /sign-form/<submissionId>?t=<person_token>: HR started the submission, the
+// company signer signed first; the person signs their own part here and that
+// completes it. Same no-session reasoning as the public form above — the
+// server reads/writes with the service-role key, but only for the one
+// submission whose secret token matches, and only the person's own fields.
+
+interface PersonSignRow {
+  id: string;
+  company_id: string;
+  form_id: string;
+  form_title: string | null;
+  submitter_name: string | null;
+  responses: Record<string, unknown> | null;
+  person_token: string | null;
+  person_signed_at: string | null;
+  completed_at: string | null;
+}
+
+/** Same length + every character, without stopping at the first difference. */
+function tokensMatch(a: string, b: string): boolean {
+  if (!a || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function hasAnswerValue(field: CustomFormField, v: unknown): boolean {
+  if (FILE_BEARING_TYPES.has(field.type)) return !!v && typeof v === "object" && "url" in (v as object);
+  if (v === undefined || v === null || v === "" || v === false) return false;
+  if (Array.isArray(v)) return v.length > 0;
+  return true;
+}
+
+/** The company part's signers still to sign — each company Heading starts a signer's part (see customFormSections.ts); [] once every part is in. */
+export function companySignersPending(fields: CustomFormField[], responses: Record<string, unknown>): string[] {
+  const sections: Array<{ name: string; complete: boolean }> = [];
+  for (const f of fields) {
+    if (f.fillBy !== "company" || f.hidden) continue;
+    if (f.type === "heading" || !sections.length) {
+      sections.push({ name: String(f.config?.signer?.name ?? "").trim() || String(f.config?.text ?? "").trim() || "the company", complete: true });
+    }
+    if (STRUCTURAL_TYPES.has(f.type) || !f.required) continue;
+    if (!hasAnswerValue(f, responses[f.id])) sections[sections.length - 1].complete = false;
+  }
+  return sections.filter((s) => !s.complete).map((s) => s.name);
+}
+
+async function handlePersonSign(request: Request, envBag: EnvBag, submissionId: string, token: string, json: (body: unknown, status?: number) => Response): Promise<Response> {
+  const H = { apikey: envBag.supabaseServiceKey, Authorization: `Bearer ${envBag.supabaseServiceKey}` };
+  const invalid = () => json({ error: "This signing link isn't valid, or the document was removed." }, 404);
+  if (!/^[0-9a-f-]{36}$/i.test(submissionId) || token.length < 20) return invalid();
+  try {
+    const subRes = await fetch(
+      `${envBag.supabaseUrl}/rest/v1/hr_custom_form_submissions?select=id,company_id,form_id,form_title,submitter_name,responses,person_token,person_signed_at,completed_at` +
+        `&id=eq.${encodeURIComponent(submissionId)}&deleted_at=is.null&limit=1`,
+      { headers: H }
+    );
+    if (!subRes.ok) throw new Error(`Supabase submission lookup failed (${subRes.status}): ${await subRes.text()}`);
+    const sub = ((await subRes.json()) as PersonSignRow[])[0];
+    if (!sub || !sub.person_token || !tokensMatch(sub.person_token, token)) return invalid();
+
+    const formRes = await fetch(
+      `${envBag.supabaseUrl}/rest/v1/hr_custom_forms?select=id,company_id,title,description,fields,notify_firebase_uids,document_template,drive_upload_enabled,discord_webhook_url` +
+        `&id=eq.${encodeURIComponent(sub.form_id)}&company_id=eq.${encodeURIComponent(sub.company_id)}&limit=1`,
+      { headers: H }
+    );
+    if (!formRes.ok) throw new Error(`Supabase form lookup failed (${formRes.status}): ${await formRes.text()}`);
+    const form = ((await formRes.json()) as FormRow[])[0];
+    if (!form) return invalid();
+
+    const saved = sub.responses ?? {};
+    const waitingOn = companySignersPending(form.fields, saved);
+    const signed = !!sub.person_signed_at || !!sub.completed_at;
+
+    if (request.method === "GET") {
+      return json({
+        id: form.id, title: sub.form_title || form.title, description: form.description, fields: form.fields,
+        documentTemplate: form.document_template, driveUploadEnabled: form.drive_upload_enabled,
+        responses: saved, personName: sub.submitter_name, waitingOn, signed,
+      });
+    }
+    if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
+    if (signed) return json({ error: "This document is already signed." }, 409);
+    if (waitingOn.length) return json({ error: `Not ready for you yet — waiting for ${waitingOn.join(", ")} to sign first.` }, 409);
+
+    const formData = await request.formData();
+    const responsesRaw = formData.get("responses");
+    const submittedValues = typeof responsesRaw === "string" ? (JSON.parse(responsesRaw) as Record<string, unknown>) : {};
+    const submitterName = (formData.get("submitterName") as string | null)?.trim() || sub.submitter_name;
+
+    // Only the person's own fields — the company's part is kept exactly as signed.
+    let accessToken: string | null = null;
+    const merged: Record<string, unknown> = { ...saved };
+    for (const field of form.fields) {
+      if (STRUCTURAL_TYPES.has(field.type) || field.fillBy === "company") continue;
+      if (FILE_BEARING_TYPES.has(field.type)) {
+        const file = formData.get(`file_${field.id}`);
+        if (file instanceof File && file.size > 0) {
+          if (!envBag.storageBucket) return json({ error: "Server missing VITE_FIREBASE_STORAGE_BUCKET" }, 500);
+          if (!accessToken) accessToken = await getGoogleAccessToken(envBag.serviceAccountEmail, envBag.privateKey);
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          const objectPath = `companies/${form.company_id}/custom-forms/${form.id}/${sub.id}/${Date.now()}-${file.name.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+          const fileUrl = await uploadFileToStorage(envBag.storageBucket, accessToken, objectPath, file.type || "application/octet-stream", bytes);
+          merged[field.id] = { url: fileUrl, path: objectPath, fileName: file.name, mimeType: file.type, size: file.size };
+        } else if (field.required && !field.hidden) {
+          return json({ error: `"${field.label}" is required.` }, 400);
+        }
+      } else {
+        const v = submittedValues[field.id];
+        if (field.required && !field.hidden && (v === undefined || v === null || v === "" || v === false)) {
+          return json({ error: `"${field.label}" is required.` }, 400);
+        }
+        if (v !== undefined) merged[field.id] = v;
+      }
+    }
+
+    // Only while still unsigned with this token — a second Submit (or a race) changes nothing.
+    const now = new Date().toISOString();
+    const patchRes = await fetch(
+      `${envBag.supabaseUrl}/rest/v1/hr_custom_form_submissions?id=eq.${encodeURIComponent(sub.id)}` +
+        `&person_token=eq.${encodeURIComponent(sub.person_token)}&person_signed_at=is.null&completed_at=is.null&deleted_at=is.null`,
+      {
+        method: "PATCH",
+        headers: { ...H, "Content-Type": "application/json", Prefer: "return=representation" },
+        body: JSON.stringify({ responses: merged, submitter_name: submitterName, person_signed_at: now, completed_at: now }),
+      }
+    );
+    if (!patchRes.ok) throw new Error(`hr_custom_form_submissions update failed (${patchRes.status}): ${await patchRes.text()}`);
+    const updated = (await patchRes.json()) as unknown[];
+    if (!updated.length) return json({ error: "This document is already signed." }, 409);
+
+    try {
+      if (!accessToken) accessToken = await getGoogleAccessToken(envBag.serviceAccountEmail, envBag.privateKey);
+      const hrUids = await resolveNotifyRecipients(envBag, form.company_id, form.notify_firebase_uids);
+      const dedupeId = `customform_person_${sub.id}`;
+      const link = `/m/hr/hr-dashboard?tab=customForms`;
+      const title = sub.form_title || form.title;
+      const body = `${submitterName || "The person"} signed — every signature is in`;
+      await bellForNonHrRecipients({ supabaseUrl: envBag.supabaseUrl, serviceKey: envBag.supabaseServiceKey }, form.company_id, hrUids, {
+        title, body, link, eventKey: "hr.custom_form_submission", idempotencyKey: dedupeId,
+      });
+      await Promise.all(hrUids.map((uid) => writeNotification(envBag, accessToken!, uid, dedupeId, { title, body, formId: form.id, submissionId: sub.id, link })));
+    } catch (err) {
+      console.error("[custom-forms] person-signed notification failed (the signature was still saved):", err);
+    }
+    if (form.discord_webhook_url) {
+      try {
+        await postDiscordSubmissionNotice(form.discord_webhook_url, { formTitle: sub.form_title || form.title, submitterName, submittedAt: now, fields: form.fields, responses: merged });
+      } catch (err) {
+        console.error("[custom-forms] Discord notify failed (the signature was still saved):", err);
+      }
+    }
+    return json({ success: true, submissionId: sub.id, responses: merged });
+  } catch (err) {
+    console.error("[custom-forms] person sign error:", err);
+    return json({ error: err instanceof Error ? err.message : "Signing failed" }, 500);
+  }
+}
+
 export async function handleCustomFormsRequest(request: Request, env?: Record<string, string | undefined>): Promise<Response> {
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
@@ -287,6 +451,10 @@ export async function handleCustomFormsRequest(request: Request, env?: Record<st
       return json({ error: err instanceof Error ? err.message : "Discord test failed" }, 500);
     }
   }
+
+  // The person's no-login link for a form the company signed first.
+  const signId = url.searchParams.get("sign");
+  if (signId) return handlePersonSign(request, envBag, signId, url.searchParams.get("t") ?? "", json);
 
   const slug = url.searchParams.get("slug");
   if (!slug) return json({ error: "Missing slug" }, 400);

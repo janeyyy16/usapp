@@ -29,6 +29,7 @@ import {
 } from "@/lib/formElements";
 import { canSignSection, hasAnswer, inSigningOrder, isSectionsTurn, isSignerSectionComplete, sectionSigner, sectionsBefore, signerSectionName, splitSignerSections, type CurrentSigner, type SignerSection } from "@/lib/customFormSections";
 import { CustomFormSignatureInput } from "@/components/CustomFormSignatureInput";
+import { printedNameFields, signatureOverNameCaption } from "@/lib/signatureName";
 
 export type CustomFormRendererValue = any;
 
@@ -64,6 +65,13 @@ interface Props {
    * signer opening a direct link sees the whole thing they're signing.
    */
   showSubmitterPart?: boolean;
+  /**
+   * Submitter mode: also show the company's part, read-only with what's
+   * already saved in initialValues — the person's no-login link when the
+   * company signed first (SignCustomFormPage), so they see the signature
+   * already on the document they're signing. Never sent back on submit.
+   */
+  showCompanyPart?: boolean;
 }
 
 /** Answers drawn on a line with the label underneath in paper view — the rest keep their usual label-above layout. */
@@ -180,8 +188,8 @@ function validateFieldValue(field: CustomFormField, value: any, valuesByName: Re
   return null;
 }
 
-/** A Signature field's printed-name line: its current value, and whether it's pre-printed (read-only). */
-interface SignerName { name: string; locked: boolean }
+/** A Signature field's printed-name line: its current value, and whether the signer can see it on the form (then the typed signature must match it). */
+interface SignerName { name: string; shown: boolean }
 type RowProps = { field: CustomFormField; value: any; disabled: boolean; onChange: (v: any) => void; valuesByName: Record<string, any>; signer?: SignerName };
 
 function FieldRow({ field, value, disabled, onChange, valuesByName, signer }: RowProps) {
@@ -211,7 +219,7 @@ function FieldRow({ field, value, disabled, onChange, valuesByName, signer }: Ro
         {field.helpText && <p className="text-xs text-muted-foreground -mt-1">{field.helpText}</p>}
         <fieldset disabled={disabled} className="contents">
           {field.type === "signature" ? (
-            <CustomFormSignatureInput field={field} onChange={onChange} signerName={signer?.name} signerNameLocked={signer?.locked} />
+            <CustomFormSignatureInput field={field} onChange={onChange} signerName={signer?.name} signerNameShown={signer?.shown} />
           ) : (
             <def.FillInput field={field} value={value} onChange={onChange} valuesByName={valuesByName} />
           )}
@@ -225,7 +233,17 @@ function FieldRow({ field, value, disabled, onChange, valuesByName, signer }: Ro
 function PaperLineRow({ field, value, disabled, onChange, valuesByName, signer }: RowProps) {
   const def = ELEMENT_REGISTRY[field.type];
   if (!def) return null;
-  const line = (
+  // A signature over its printed name, as on the finished document: the name on the line, centered, captioned.
+  const printedName = field.type === "signature" ? signer?.name?.trim() : "";
+  const line = printedName ? (
+    <>
+      <div className="text-center font-bold text-[12px] tracking-wide -mt-1 pb-0.5">{printedName.toUpperCase()}</div>
+      <div className="paper-rule" />
+      <div className="paper-label text-center" title={field.tooltip || undefined}>
+        {signatureOverNameCaption(field.label)}{field.required && !field.readonly && <span className="text-red-600 ml-0.5">*</span>}
+      </div>
+    </>
+  ) : (
     <>
       <div className="paper-rule" />
       <div className="paper-label" title={field.tooltip || undefined}>
@@ -240,7 +258,7 @@ function PaperLineRow({ field, value, disabled, onChange, valuesByName, signer }
         {/* A signature's line and label go between the pad and its Type/Draw controls. */}
         {field.type === "signature" ? (
           <fieldset disabled={disabled} className="contents">
-            <CustomFormSignatureInput field={field} onChange={onChange} signerName={signer?.name} signerNameLocked={signer?.locked} belowCanvas={line} controlsFirst />
+            <CustomFormSignatureInput field={field} onChange={onChange} signerName={signer?.name} signerNameShown={signer?.shown} belowCanvas={line} controlsFirst />
           </fieldset>
         ) : (
           <>
@@ -256,7 +274,7 @@ function PaperLineRow({ field, value, disabled, onChange, valuesByName, signer }
 }
 
 /** A field of a signer section someone already completed — shown as saved, not editable (a signature can't be redrawn over). */
-function SignedFieldRow({ field, value, paper }: { field: CustomFormField; value: any; paper?: boolean }) {
+function SignedFieldRow({ field, value, paper, printedName }: { field: CustomFormField; value: any; paper?: boolean; printedName?: string }) {
   const def = ELEMENT_REGISTRY[field.type];
   const isFile = !!def?.isFileField;
   const text = def?.formatValue ? def.formatValue(value, field) : typeof value === "string" || typeof value === "number" ? String(value) : "";
@@ -265,13 +283,20 @@ function SignedFieldRow({ field, value, paper }: { field: CustomFormField; value
     return (
       <div style={applyFieldStyle(field)} className="paper-line-row self-end">
         <div className={`paper-line ${field.displayMode === "block" && field.width < 100 ? "paper-gutter" : ""}`}>
-          {isFile ? (
-            value?.url ? <img src={value.url} alt={field.label} className="h-16 w-auto max-w-full" /> : <div className="h-16" />
+          {isFile && printedName ? (
+            // Signature over printed name: the name centered on the line, the signature centered over it (as on the PDF).
+            <div className="relative h-16">
+              <div className="absolute inset-x-0 bottom-0.5 text-center font-bold text-[12px] tracking-wide">{printedName.toUpperCase()}</div>
+              {value?.url && <div className="absolute inset-x-0 bottom-1.5 flex justify-center"><img src={value.url} alt={field.label} className="max-h-14 max-w-[92%] w-auto h-auto" /></div>}
+            </div>
+          ) : isFile ? (
+            // On the line, left-aligned, in its own shape — a signature is saved cropped to its ink (src/lib/signatureInk.ts).
+            <div className="h-16 flex items-end">{value?.url && <img src={value.url} alt={field.label} className="max-h-16 max-w-full w-auto h-auto" />}</div>
           ) : (
             <div className="px-0.5 pb-1">{text || "\u00a0"}</div>
           )}
           <div className="paper-rule" />
-          <div className="paper-label">{field.label}</div>
+          <div className={`paper-label${isFile && printedName ? " text-center" : ""}`}>{isFile && printedName ? signatureOverNameCaption(field.label) : field.label}</div>
         </div>
       </div>
     );
@@ -281,7 +306,7 @@ function SignedFieldRow({ field, value, paper }: { field: CustomFormField; value
       <div className={`flex flex-col gap-1.5 ${field.displayMode === "block" && field.width < 100 ? "pr-4" : ""}`}>
         <span className="text-sm font-medium text-muted-foreground">{field.label}</span>
         {isFile ? (
-          value?.url ? <img src={value.url} alt={field.label} className="h-16 w-auto max-w-full self-start rounded-md bg-white p-1" /> : <span className="text-sm">—</span>
+          value?.url ? <img src={value.url} alt={field.label} className="max-h-16 w-auto h-auto max-w-full self-start rounded-md bg-white p-1" /> : <span className="text-sm">—</span>
         ) : (
           <span className="text-sm">{text || "—"}</span>
         )}
@@ -290,11 +315,18 @@ function SignedFieldRow({ field, value, paper }: { field: CustomFormField; value
   );
 }
 
-export function CustomFormRenderer({ fields: allFields, onSubmit, mode = "submitter", initialValues, paper, signer, showSubmitterPart }: Props) {
+export function CustomFormRenderer({ fields: allFields, onSubmit, mode = "submitter", initialValues, paper, signer, showSubmitterPart, showCompanyPart }: Props) {
   const fields = useMemo(
-    () => (mode === "company" && showSubmitterPart ? allFields : allFields.filter((f) => (mode === "company" ? f.fillBy === "company" : f.fillBy !== "company"))),
-    [allFields, mode, showSubmitterPart]
+    () =>
+      (mode === "company" && showSubmitterPart) || (mode === "submitter" && showCompanyPart)
+        ? allFields
+        : allFields.filter((f) => (mode === "company" ? f.fillBy === "company" : f.fillBy !== "company")),
+    [allFields, mode, showSubmitterPart, showCompanyPart]
   );
+  /** The person filling it in, shown the company's saved part read-only. */
+  const companyReadOnly = mode === "submitter" && !!showCompanyPart;
+  /** The submitter's own fields — what identifies them and what they send. */
+  const submitterFields = useMemo(() => fields.filter((f) => f.fillBy !== "company"), [fields]);
   const [values, setValues] = useState<Record<string, any>>(() => ({
     ...Object.fromEntries(fields.filter((f) => f.defaultValue !== undefined).map((f) => [f.id, f.defaultValue])),
     ...(initialValues ?? {}),
@@ -311,37 +343,21 @@ export function CustomFormRenderer({ fields: allFields, onSubmit, mode = "submit
   // Only asked when the form itself has no way to identify who filled it out — a form
   // that already asks for a name (Full Name field, or a "Name"-labeled text/email field)
   // never shows this, so nobody types their name twice.
-  const needsAutoName = useMemo(() => mode === "submitter" && !hasNameYieldingField(fields), [fields, mode]);
+  const needsAutoName = useMemo(() => mode === "submitter" && !hasNameYieldingField(submitterFields), [submitterFields, mode]);
   const [autoName, setAutoName] = useState("");
 
   const valuesByName = useMemo(() => Object.fromEntries(allFields.map((f) => [f.name, values[f.id]])), [allFields, values]);
 
   // Each Signature's printed-name line (config.nameField, else the nearest
-  // "Name" / "Printed Name" / "Full Name" field in its block) — its typed
-  // signature is that name, as on the other HR forms.
-  const signerNameFieldBySig = useMemo(() => {
-    const isNameField = (g: CustomFormField) => (g.type === "shortText" || g.type === "fullName") && /^(full |printed )?name$|printed name|full name/i.test((g.label || "").trim());
-    const map = new Map<string, CustomFormField>();
-    allFields.forEach((f, i) => {
-      if (f.type !== "signature") return;
-      const named = f.config?.nameField ? allFields.find((g) => g.name === f.config.nameField) : undefined;
-      if (named) { map.set(f.id, named); return; }
-      for (const step of [1, -1]) {
-        for (let j = i + step; j >= 0 && j < allFields.length; j += step) {
-          const g = allFields[j];
-          if (g.type === "heading" || g.type === "signature" || g.type === "pageBreak") break;
-          if (isNameField(g)) { map.set(f.id, g); return; }
-        }
-      }
-    });
-    return map;
-  }, [allFields]);
+  // "Name" / "Printed Name" / "Full Name" field in its block) — printed under
+  // the signature (signature over printed name), same as the document.
+  const signerNameFieldBySig = useMemo(() => printedNameFields(allFields), [allFields]);
   const signerFor = (f: CustomFormField): SignerName | undefined => {
     const nameField = signerNameFieldBySig.get(f.id);
     if (!nameField) return undefined;
     const v = values[nameField.id];
     const name = typeof v === "string" ? v.trim() : v?.first ? [v.first, v.last].filter(Boolean).join(" ") : "";
-    return { name, locked: !!nameField.readonly };
+    return { name, shown: !nameField.hidden };
   };
 
   // Company mode with more than one signer section (e.g. the CEO, then HR),
@@ -408,6 +424,7 @@ export function CustomFormRenderer({ fields: allFields, onSubmit, mode = "submit
     for (const group of page.groups) {
       for (const f of group.fields) {
         if (mode === "company" && f.fillBy !== "company") continue; // the submitter's part, shown read-only
+        if (companyReadOnly && f.fillBy === "company") continue; // the company's part, already signed
         const { visible } = computeFieldState(f, valuesByName);
         if (!visible) continue;
         const err = validateFieldValue(f, values[f.id], valuesByName);
@@ -437,8 +454,8 @@ export function CustomFormRenderer({ fields: allFields, onSubmit, mode = "submit
     const sending = signerSections.length ? new Set([...signedFieldIds, ...sectionsBeingSigned().flatMap((s) => s.fields.map((f) => f.id))]) : null;
     try {
       await onSubmit(
-        Object.fromEntries(fields.filter((f) => values[f.id] !== undefined && (!sending || sending.has(f.id))).map((f) => [f.id, values[f.id]])),
-        needsAutoName ? autoName.trim() || null : deriveSubmitterName(fields, values)
+        Object.fromEntries(fields.filter((f) => values[f.id] !== undefined && (!sending || sending.has(f.id)) && !(companyReadOnly && f.fillBy === "company")).map((f) => [f.id, values[f.id]])),
+        needsAutoName ? autoName.trim() || null : deriveSubmitterName(submitterFields, values)
       );
       setSubmitted(true);
       if (submitConfig.redirectUrl) window.location.href = submitConfig.redirectUrl;
@@ -462,7 +479,19 @@ export function CustomFormRenderer({ fields: allFields, onSubmit, mode = "submit
     const row = <Row key={f.id} field={f} value={values[f.id]} disabled={disabled} onChange={(v) => setValue(f.id, v)} valuesByName={valuesByName} signer={signerFor(f)} />;
     // The submitter's part (showSubmitterPart): text as written, answers read-only.
     if (mode === "company" && f.fillBy !== "company") {
-      return ELEMENT_REGISTRY[f.type]?.kind === "structural" ? row : <SignedFieldRow key={f.id} field={f} value={values[f.id]} paper={!!paper} />;
+      return ELEMENT_REGISTRY[f.type]?.kind === "structural" ? row : <SignedFieldRow key={f.id} field={f} value={values[f.id]} paper={!!paper} printedName={f.type === "signature" ? signerFor(f)?.name : undefined} />;
+    }
+    // The company's part on the person's link (showCompanyPart): already signed, read-only.
+    if (companyReadOnly && f.fillBy === "company") {
+      if (f.type === "heading") {
+        return (
+          <Fragment key={f.id}>
+            {row}
+            <p className="w-full -mt-2 text-xs font-semibold text-green-400 flex items-center gap-1"><CheckCircle2 className="h-3.5 w-3.5" /> Signed</p>
+          </Fragment>
+        );
+      }
+      return ELEMENT_REGISTRY[f.type]?.kind === "structural" ? row : <SignedFieldRow key={f.id} field={f} value={values[f.id]} paper={!!paper} printedName={f.type === "signature" ? signerFor(f)?.name : undefined} />;
     }
     // Someone else's part, not signed yet: just its heading and who it's waiting for.
     const section = sectionOfField.get(f.id);
@@ -484,7 +513,7 @@ export function CustomFormRenderer({ fields: allFields, onSubmit, mode = "submit
         </Fragment>
       );
     }
-    return ELEMENT_REGISTRY[f.type]?.kind === "structural" ? row : <SignedFieldRow key={f.id} field={f} value={values[f.id]} paper={!!paper} />;
+    return ELEMENT_REGISTRY[f.type]?.kind === "structural" ? row : <SignedFieldRow key={f.id} field={f} value={values[f.id]} paper={!!paper} printedName={f.type === "signature" ? signerFor(f)?.name : undefined} />;
   };
 
   // The auto-name prompt (if needed) and this page's fields.

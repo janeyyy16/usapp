@@ -82,11 +82,20 @@ export function CustomFormSignersModal({
                   </span>
                 </div>
                 <ul className="space-y-1.5 text-xs">
-                  <li className="flex items-center gap-2">
-                    <CheckCircle2 className="h-3.5 w-3.5 text-green-400 shrink-0" />
-                    <span className="text-muted-foreground w-28 shrink-0">{firstPart}</span>
-                    <span>{s.submitterName || "Someone"} · {new Date(s.submittedAt).toLocaleDateString()}</span>
-                  </li>
+                  {/* Company signs first (migration 0536): the person signs last, from their own link. */}
+                  {s.companyFirst && s.personToken && !s.personSignedAt && !s.completedAt ? (
+                    <li className="flex items-center gap-2">
+                      <Clock className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                      <span className="text-muted-foreground w-28 shrink-0">{firstPart}</span>
+                      <span className="text-muted-foreground">{s.submitterName || "The person"} · signs after the company, from their own link</span>
+                    </li>
+                  ) : (
+                    <li className="flex items-center gap-2">
+                      <CheckCircle2 className="h-3.5 w-3.5 text-green-400 shrink-0" />
+                      <span className="text-muted-foreground w-28 shrink-0">{firstPart}</span>
+                      <span>{s.submitterName || "Someone"} · {new Date(s.personSignedAt || s.submittedAt).toLocaleDateString()}</span>
+                    </li>
+                  )}
                   {ordered.map((sec, i) => {
                     const name = signerSectionName(sec);
                     const done = isSignerSectionComplete(sec, s.responses) || (!!s.completedAt && sections.length === 1);

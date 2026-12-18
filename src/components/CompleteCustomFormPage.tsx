@@ -9,16 +9,22 @@
  * part open — a part locked to someone else (config.signer, see
  * customFormSections.ts) shows "Waiting for … to sign." Saving goes through
  * the same saveCompanyPart as the Complete dialog in CustomFormsPanel.
+ *
+ * Company signs first (migration 0536 — HR started it with "Sign first"):
+ * the person hasn't filled anything in yet; once the company has signed,
+ * this page shows who it's waiting for and their no-login link to send on.
  */
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "@tanstack/react-router";
-import { ChevronLeft, Loader2 } from "lucide-react";
+import { CheckCircle2, ChevronLeft, Link2, Loader2 } from "lucide-react";
 import { AppHeader } from "@/components/Header";
 import { useAuth } from "@/lib/auth";
 import { FillFormSignInRequired } from "@/components/FillFormSignInRequired";
 import { getMyProfileId } from "@/lib/supabase/users";
 import { getCustomForm, getCustomFormSubmission, type CustomForm, type CustomFormSubmission } from "@/lib/supabase/customForms";
 import { saveCompanyPart } from "@/lib/customFormCompletion";
+import { personSignPath, submissionStage } from "@/lib/customFormCompanyFirst";
+import { getAppUrl } from "@/lib/appUrl";
 import type { CurrentSigner } from "@/lib/customFormSections";
 import { CustomFormRenderer, type CustomFormRendererValue } from "@/components/CustomFormRenderer";
 import { InlinePdfLink } from "@/components/InlinePdfViewer";
@@ -33,6 +39,7 @@ export function CompleteCustomFormPage({ submissionId }: { submissionId: string 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<{ waitingOn: string[]; documentError: boolean } | null>(null);
+  const [copiedPersonLink, setCopiedPersonLink] = useState(false);
 
   useEffect(() => {
     if (!ready || !uid) return;
@@ -71,6 +78,25 @@ export function CompleteCustomFormPage({ submissionId }: { submissionId: string 
     setDone({ waitingOn: result.waitingOn, documentError: result.documentError });
   };
 
+  const stage = form && submission ? submissionStage(form, submission) : null;
+  const personName = submission?.submitterName || "the person";
+  const personPath = submission ? personSignPath(submission) : null;
+  const copyPersonLink = () => {
+    if (!personPath) return;
+    void navigator.clipboard.writeText(`${getAppUrl()}${personPath}`);
+    setCopiedPersonLink(true);
+    setTimeout(() => setCopiedPersonLink(false), 1500);
+  };
+  /** The company has signed first; now it's the person's turn, from their own link. */
+  const personNext = (
+    <div className="mt-3 flex flex-col items-center gap-2">
+      <p className="text-xs text-muted-foreground">Next: send {personName} their link — they read it, sign their part, and it's done.</p>
+      <button type="button" onClick={copyPersonLink} className="btn text-xs px-3 py-1.5 flex items-center gap-1">
+        {copiedPersonLink ? <><CheckCircle2 className="h-3.5 w-3.5 text-green-400" /> Copied</> : <><Link2 className="h-3.5 w-3.5" /> Copy link for {personName}</>}
+      </button>
+    </div>
+  );
+
   return (
     <div className="min-h-screen bg-background">
       <AppHeader />
@@ -87,12 +113,18 @@ export function CompleteCustomFormPage({ submissionId }: { submissionId: string 
           </div>
         ) : error || !form || !submission ? (
           <div className="panel p-6 text-sm text-red-300">{error ?? "This signing link isn't valid."}</div>
+        ) : !done && stage === "person" ? (
+          <div className="panel p-6 text-center">
+            <p className="text-sm font-semibold mb-1">The company's part is signed — waiting for {personName} to sign.</p>
+            {personNext}
+          </div>
         ) : done || submission.completedAt ? (
           <div className="panel p-6 text-center">
             <p className="text-sm font-semibold mb-1">
               {done ? "✅ Signed — thank you." : "This document is already fully signed."}
             </p>
             {done && done.waitingOn.length > 0 && <p className="text-xs text-muted-foreground">Still waiting on: {done.waitingOn.join(", ")}.</p>}
+            {done && stage === "person" && personNext}
             {done && !done.waitingOn.length && <p className="text-xs text-muted-foreground">Everyone has signed — the finished document is saved.</p>}
             {done?.documentError && <p className="text-xs text-amber-400 mt-1">The document couldn't be saved just now — HR can open it from Custom Forms to save it.</p>}
             {submission.pdfUrl && (
@@ -105,7 +137,9 @@ export function CompleteCustomFormPage({ submissionId }: { submissionId: string 
           <div className="panel p-4 sm:p-5">
             <h1 className="text-lg font-bold mb-1">{submission.formTitle || form.title}</h1>
             <p className="text-sm text-muted-foreground mb-4">
-              Submitted by {submission.submitterName || "Someone"} on {new Date(submission.submittedAt).toLocaleDateString()}. Read the document, then sign your part at the bottom.
+              {submission.companyFirst
+                ? `Prepared for ${personName}. Read the document, then sign your part at the bottom${submission.personToken ? ` — ${personName} signs after you, from their own link.` : "."}`
+                : `Submitted by ${submission.submitterName || "Someone"} on ${new Date(submission.submittedAt).toLocaleDateString()}. Read the document, then sign your part at the bottom.`}
             </p>
             <CustomFormRenderer
               key={submission.id}
