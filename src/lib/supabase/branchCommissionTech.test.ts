@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { resolveCommissionTier } from "./branchManagerCommission";
-import { CONDITION3_BOTH_MISSED_SINCE, CONDITION4_LEFT_OUT_SINCE, branchCommission, pctText, rollUpBranch, techCondition, techTotal } from "./branchCommissionTech";
+import { CONDITION3_BOTH_MISSED_SINCE, CONDITION4_AT_75_SINCE, CONDITION4_LEFT_OUT_SINCE, branchCommission, pctText, rollUpBranch, techCondition, techTotal } from "./branchCommissionTech";
 
 const tierOf = (completionPct: number, ltpPct: number, isTrainee = false) => techCondition({ completionPct, ltpPct, isTrainee })?.tier ?? null;
 
@@ -60,8 +60,8 @@ describe("branchCommission", () => {
   });
 });
 
-describe("resolveCommissionTier (Dec 22 policy)", () => {
-  const tierAt = (c: number, l: number) => resolveCommissionTier(c, l).tier;
+describe("resolveCommissionTier (Dec 22 morning policy, rules 2)", () => {
+  const tierAt = (c: number, l: number) => resolveCommissionTier(c, l, 2).tier;
   const pay = (...a: Parameters<typeof branchCommission>) => { const r = branchCommission(...a); return [r.tier, r.completedTickets, r.earned]; };
 
   it("both met 1, one missed 2, both missed 3, under 35% / over 70% 4", () => {
@@ -80,6 +80,36 @@ describe("resolveCommissionTier (Dec 22 policy)", () => {
   });
 });
 
+describe("resolveCommissionTier (Naveen's final table, rules 3)", () => {
+  const tierAt = (c: number, l: number) => resolveCommissionTier(c, l).tier;
+  const pay = (...a: Parameters<typeof branchCommission>) => { const r = branchCommission(...a); return [r.tier, r.completedTickets, r.earned]; };
+
+  it("Condition 4 is Completion 35.00% or lower, or LTP 75.00% or higher", () => {
+    expect([tierAt(35, 40), tierAt(35.01, 40), tierAt(60, 74.99), tierAt(60, 75), tierAt(34.99, 10), tierAt(90, 80)]).toEqual([4, 2, 2, 4, 4, 4]);
+  });
+
+  it("Condition 4 overrides: the cases that used to fit both 2 and 4", () => {
+    expect([tierAt(40, 80), tierAt(30, 60)]).toEqual([4, 4]);
+  });
+
+  it("every boundary lands in exactly one Condition, to 2 decimals", () => {
+    expect([tierAt(60, 30), tierAt(50, 30), tierAt(49.99, 30), tierAt(35.5, 30), tierAt(40, 60), tierAt(60, 50), tierAt(60, 49.99), tierAt(45, 74.99)])
+      .toEqual([1, 1, 2, 2, 3, 2, 1, 3]);
+    // Rounded to 2 decimals before checking: 49.995 is 50.00, 35.004 is 35.00.
+    expect([tierAt(49.995, 30), tierAt(35.004, 30), tierAt(60, 74.996)]).toEqual([1, 4, 4]);
+  });
+
+  it("LTP 70.01–74.99% pays again; a branch paid before the change keeps the old Condition 4", () => {
+    const at = (ms: number) => new Date(Date.parse(CONDITION4_AT_75_SINCE) + ms).toISOString();
+    expect(pay([t(44.1, 13, false, 70.68)])).toEqual([3, 13, 32.5]);
+    expect(pay([t(44.1, 13, false, 70.68)], null, at(-1000))).toEqual([4, 0, 0]);
+    expect(pay([t(44.1, 13, false, 70.68)], null, at(1000))).toEqual([3, 13, 32.5]);
+    // A technician at exactly 35% was counted in a branch paid earlier, and is left out now.
+    expect(pay([t(35, 10, false, 40), t(60, 10, false, 40)], null, at(-1000))).toEqual([2, 20, 100]);
+    expect(pay([t(35, 10, false, 40), t(60, 10, false, 40)])).toEqual([1, 10, 100]);
+  });
+});
+
 describe("techTotal", () => {
   it("own tickets at the rate of their own Condition: 1, 2, 3, 4", () => {
     expect([t(61.1, 19), t(36, 8), t(47.1, 13, false, 61.35), t(21.3, 21)].map(techTotal)).toEqual([190, 40, 32.5, 0]);
@@ -92,7 +122,7 @@ describe("techTotal", () => {
 
 describe("techCondition", () => {
   it("uses the same policy as the branch, on the technician's own numbers", () => {
-    expect([tierOf(61.1, 41.1), tierOf(36, 41.1), tierOf(42.9, 67.4), tierOf(21.3, 41.1), tierOf(63, 72)]).toEqual([1, 2, 3, 4, 4]);
+    expect([tierOf(61.1, 41.1), tierOf(36, 41.1), tierOf(42.9, 67.4), tierOf(21.3, 41.1), tierOf(63, 72), tierOf(63, 75)]).toEqual([1, 2, 3, 4, 2, 4]);
   });
 
   it("nothing for a trainee, or before a Completion % is typed in", () => {

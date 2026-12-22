@@ -8,7 +8,8 @@ describe("branchBreakdown", () => {
   it("Columbus: both targets missed, Condition 3", () => {
     const b = branchBreakdown([t("A", 50, 50.17, 20), t("B", 44.1, 50.17, 12), t("C", 13, 50.17, 2), t("D", 0, 0, 0)]);
     expect(b.techs.map((x) => x.counted)).toEqual(["average", "average", "condition4", "blank"]);
-    expect(b.techs[2].why).toBe("Condition 4 (Completion under 35%), left out");
+    expect(b.techs[2].why).toBe("Condition 4 (Completion 35% or lower), left out");
+    expect(b.checks.map((c) => c.label).slice(0, 2)).toEqual(["Completion 35% or lower?", "LTP 75% or higher?"]);
     expect(b.completion).toBe("(50.00% + 44.10%) ÷ 2 = 47.05%");
     expect(b.ltp).toBe("50.17%, the same for each technician");
     expect(b.tickets).toBe("20 + 12 = 32");
@@ -40,7 +41,7 @@ describe("branchBreakdown", () => {
     const typed = branchBreakdown([t("A", 60, 40, 0), t("B", 55, 40, 0)], 30);
     expect([typed.completion, typed.tickets, typed.pay]).toEqual(["(60.00% + 55.00%) ÷ 2 = 57.50%", "30, typed in for the whole branch", "$10.00 × 30 tickets = $300.00"]);
     const highLtp = branchBreakdown([t("A", 60, 69, 10), t("B", 60, 75, 10)]);
-    expect([highLtp.techs[1].why, highLtp.verdict]).toEqual(["Condition 4 (LTP over 70%), left out", "One target missed: Condition 2."]);
+    expect([highLtp.techs[1].why, highLtp.verdict]).toEqual(["Condition 4 (LTP 75% or higher), left out", "One target missed: Condition 2."]);
     const all4 = branchBreakdown([t("A", 20, 40, 5)]);
     expect([all4.checks.length, all4.verdict, all4.pay]).toEqual([0, "Everyone with numbers is Condition 4, so the branch gets no commission.", "No commission: $0.00"]);
     const none = branchBreakdown([t("A", 0, 0, 0)]);
