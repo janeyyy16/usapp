@@ -141,8 +141,8 @@ export const pctText = (n: number) => `${n.toFixed(2)}%`;
  * reference — the commission is paid on the branch's Condition. Null for a trainee, or
  * until a Completion % is typed in (blank would otherwise read as 0% = Condition 4).
  */
-export function techCondition(t: { completionPct: number; ltpPct: number; isTrainee: boolean }): CommissionTierResult | null {
-  return t.isTrainee || t.completionPct <= 0 ? null : resolveCommissionTier(t.completionPct, t.ltpPct);
+export function techCondition(t: { completionPct: number; ltpPct: number; isTrainee: boolean }, rules: CommissionRules = 3): CommissionTierResult | null {
+  return t.isTrainee || t.completionPct <= 0 ? null : resolveCommissionTier(t.completionPct, t.ltpPct, rules);
 }
 
 /**
@@ -154,10 +154,15 @@ export function techCondition(t: { completionPct: number; ltpPct: number; isTrai
 export const CONDITION4_LEFT_OUT_SINCE = "2026-12-21T20:30:00Z";
 /** Since then Condition 3 is "both targets missed" (Dec 22 policy): exactly 50% LTP or 35% Completion count too. */
 export const CONDITION3_BOTH_MISSED_SINCE = "2026-12-22T14:00:00Z";
+/** Since then Condition 4 is Completion 35.00% or lower / LTP 75.00% or higher (Naveen's final table), checked first. */
+export const CONDITION4_AT_75_SINCE = "2026-12-22T20:30:00Z";
 export const rulesPaidWith = (paidAt: string | null | undefined): CommissionRules => {
   const at = paidAt ? Date.parse(paidAt) : NaN;
-  if (Number.isNaN(at)) return 2;
-  return at < Date.parse(CONDITION4_LEFT_OUT_SINCE) ? 0 : at < Date.parse(CONDITION3_BOTH_MISSED_SINCE) ? 1 : 2;
+  if (Number.isNaN(at)) return 3;
+  return at < Date.parse(CONDITION4_LEFT_OUT_SINCE) ? 0
+    : at < Date.parse(CONDITION3_BOTH_MISSED_SINCE) ? 1
+    : at < Date.parse(CONDITION4_AT_75_SINCE) ? 2
+    : 3;
 };
 
 export type TechNumbers = { completionPct: number; ltpPct: number; completedTickets: number; isTrainee: boolean };
@@ -213,9 +218,10 @@ function averages(techs: TechNumbers[], oldWay: boolean) {
  * Who counts in a branch: trainees out, Condition 4 out (not for a branch paid
  * the old way); `source` gives the % and tickets, `pool` is who the % are averaged over.
  */
-export function splitBranch<T extends TechNumbers>(techs: T[], oldWay = false) {
+export function splitBranch<T extends TechNumbers>(techs: T[], rules: CommissionRules = 3) {
+  const oldWay = rules === 0;
   const regular = techs.filter((t) => !t.isTrainee);
-  const isOut = (t: T) => !oldWay && techCondition(t)?.tier === 4;
+  const isOut = (t: T) => !oldWay && techCondition(t, rules)?.tier === 4;
   const left = regular.filter(isOut);
   const counted = regular.filter((t) => !isOut(t));
   const allCondition4 = left.length > 0 && !counted.some((t) => t.completionPct > 0 || t.ltpPct > 0 || t.completedTickets > 0);
@@ -229,10 +235,10 @@ export function splitBranch<T extends TechNumbers>(techs: T[], oldWay = false) {
  * the same in the %, so one with many tickets can't carry the branch to a
  * better Condition on their own (Atlanta 12/6: 48.33%, not 51.69%).
  */
-export function rollUpBranch(techs: TechNumbers[], oldWay = false): BranchRollUp {
-  const { regular, left, counted, allCondition4, source } = splitBranch(techs, oldWay);
+export function rollUpBranch(techs: TechNumbers[], rules: CommissionRules = 3): BranchRollUp {
+  const { regular, left, counted, allCondition4, source } = splitBranch(techs, rules);
   return {
-    ...averages(source, oldWay),
+    ...averages(source, rules === 0),
     ...(allCondition4 ? { completedTickets: 0 } : {}),
     counted: counted.length,
     trainees: techs.length - regular.length,
@@ -245,8 +251,8 @@ export function rollUpBranch(techs: TechNumbers[], oldWay = false): BranchRollUp
 /** One branch, one week: its numbers, Condition and commission. A branch ticket total typed in replaces the technicians' tickets. */
 export function branchCommission(techs: TechNumbers[], ticketsOverride: number | null = null, paidAt: string | null = null) {
   const rules = rulesPaidWith(paidAt);
-  const rolled = rollUpBranch(techs, rules === 0);
+  const rolled = rollUpBranch(techs, rules);
   const roll = ticketsOverride === null ? rolled : { ...rolled, completedTickets: ticketsOverride };
-  const tier = roll.allCondition4 ? resolveCommissionTier(0, 0) : resolveCommissionTier(roll.completionPct, roll.ltpPct, rules);
+  const tier = roll.allCondition4 ? resolveCommissionTier(0, 0, rules) : resolveCommissionTier(roll.completionPct, roll.ltpPct, rules);
   return { ...roll, ...tier, ticketsFromBranch: ticketsOverride !== null, earned: roll.counted === 0 ? 0 : tier.ratePerTicket * roll.completedTickets };
 }

@@ -74,10 +74,16 @@ describe("planImport", () => {
   it("skips lines with no numbers", () => {
     expect(byRow(3).state).toBe("skipped");
   });
-  it("flags when the app's $ differs from the sheet", () => {
+  it("LTP 70.68% with Completion 44.1% is Condition 3, the same as the sheet", () => {
     const l = byRow(4);
+    expect(l.state).toBe("ready");
+    expect(l.appAmount).toBe(32.5); // Condition 4 starts at LTP 75% now
+  });
+  it("flags when the app's $ differs from the sheet", () => {
+    const high = rows[3].map((v, i) => (i === 7 ? "80.5%" : v));
+    const l = planImport([{ name: "Table1", rows: [HEAD, high] }], ctx).find((x) => x.row === 2)!;
     expect(l.state).toBe("warning");
-    expect(l.appAmount).toBe(0); // LTP over 70% is Condition 4 in the app
+    expect(l.appAmount).toBe(0); // LTP 75% or higher is Condition 4 in the app
     expect(l.messages.join(" ")).toMatch(/sheet says 32\.50/);
   });
   it("keeps the app's BM when the sheet names the same one", () => {

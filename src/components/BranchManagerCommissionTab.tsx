@@ -113,7 +113,7 @@ const TIER_RULES: { tier: CommissionTier; rule: string; rate: string }[] = [
   { tier: 1, rule: "Both targets met", rate: "$10 / ticket" },
   { tier: 2, rule: "One target missed", rate: "$5 / ticket" },
   { tier: 3, rule: "Both targets missed", rate: "$2.50 / ticket" },
-  { tier: 4, rule: "Either one: Completion under 35% · LTP over 70%", rate: "No commission" },
+  { tier: 4, rule: "Either one: Completion 35% or lower · LTP 75% or higher", rate: "No commission" },
 ];
 // The policy as a table: each target in its own column, so no "or" / "and" to read.
 const LEGEND_ROWS: { tier: CommissionTier; completion: string; ltp: string }[] = [
@@ -121,8 +121,8 @@ const LEGEND_ROWS: { tier: CommissionTier; completion: string; ltp: string }[] =
   { tier: 2, completion: "Missed", ltp: "Met" },
   { tier: 2, completion: "Met", ltp: "Missed" },
   { tier: 3, completion: "Missed", ltp: "Missed" },
-  { tier: 4, completion: "Under 35%", ltp: "Any" },
-  { tier: 4, completion: "Any", ltp: "Over 70%" },
+  { tier: 4, completion: "35% or lower", ltp: "Any" },
+  { tier: 4, completion: "Any", ltp: "75% or higher" },
 ];
 const legendCellClass = (v: string) =>
   v === "Met" ? "text-emerald-300" : v === "Missed" ? "text-amber-300" : v === "Any" ? "text-muted-foreground" : "font-semibold text-red-300";
@@ -1823,8 +1823,8 @@ export function BranchManagerCommissionTab() {
               <thead>
                 <tr className="border-b border-white/10 text-left text-muted-foreground">
                   <th className="px-3 py-1.5 font-medium" />
-                  <th className="px-3 py-1.5 font-medium"><span className="font-semibold text-foreground">Completion</span> · target at least 50%</th>
-                  <th className="px-3 py-1.5 font-medium"><span className="font-semibold text-foreground">LTP</span> · target under 50%</th>
+                  <th className="px-3 py-1.5 font-medium"><span className="font-semibold text-foreground">Completion</span> · target 50.00% or higher</th>
+                  <th className="px-3 py-1.5 font-medium"><span className="font-semibold text-foreground">LTP</span> · target under 50.00%</th>
                   <th className="px-3 py-1.5 font-medium">Pay</th>
                 </tr>
               </thead>
@@ -1853,8 +1853,8 @@ export function BranchManagerCommissionTab() {
               </tbody>
             </table>
           </div>
-          <p className="mt-1 text-[11px] text-muted-foreground" title="Example: Completion 30% and LTP 60% fits Condition 3 and 4, so it's Condition 4.">
-            If more than one fits, the lower-paying one applies.
+          <p className="mt-1 text-[11px] text-muted-foreground" title="Example: Completion 40% and LTP 80%, or Completion 30% and LTP 60%, is Condition 4.">
+            Condition 4 is checked first and overrides the others. Rates are checked to 2 decimals.
           </p>
         </div>
         <div className="ml-auto inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">

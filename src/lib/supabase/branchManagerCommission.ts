@@ -111,29 +111,37 @@ export interface CommissionTierResult {
  *   0  before Dec 21 2026: Condition 2 from 49% Completion down; Condition 3
  *      only strictly between 35–50% Completion and 50–75% LTP
  *   1  Dec 21 2026: Condition 2 below 50% Completion; Condition 3 as in 0
- *   2  now (Dec 22 2026 policy)
+ *   2  Dec 22 2026, morning: Condition 4 at Completion under 35% / LTP over 70%
+ *   3  now (Naveen's final table, Dec 22 2026): Condition 4 at Completion
+ *      35.00% or lower / LTP 75.00% or higher
  */
-export type CommissionRules = 0 | 1 | 2;
+export type CommissionRules = 0 | 1 | 2 | 3;
 
 /**
- * The Branch Manager Commission policy (Dec 22 2026). Two targets:
- * Completion 50% or higher, LTP under 50%. Checked most-severe-first,
- * first match wins:
+ * The Branch Manager Commission policy (Naveen's final table, Dec 22 2026).
+ * Two targets: Completion 50.00% or higher, LTP under 50.00%. Rates are
+ * compared to 2 decimals. Checked in this order, first match wins (so
+ * Condition 4 overrides the others — Completion 40% + LTP 80% is 4, not 2):
  *
- *   4 (Critical Failure, $0):         completion < 35%  OR  ltp > 70%
- *   3 (Double Failure, $2.50):        both missed: completion < 50%  AND  ltp >= 50%
- *   2 (Single Failure, $5):           one missed:  completion < 50%  OR   ltp >= 50%
- *   1 (High Completion/Low LTP, $10): both met:    completion >= 50% AND  ltp < 50%
+ *   4 (Critical Failure, $0):         completion <= 35.00  OR  ltp >= 75.00
+ *   3 (Double Failure, $2.50):        both missed: completion < 50  AND  ltp >= 50
+ *   2 (Single Failure, $5):           one missed:  completion < 50  OR   ltp >= 50
+ *   1 (High Completion/Low LTP, $10): both met:    completion >= 50 AND  ltp < 50
  *
- * The policy's Condition 2 says "LTP is 50% or less"; its title is "High
- * LTP", so it's read as 50% or more. LTP over 70% is always 4 (the old
- * policy's Condition 3 went to 75%, overlapping 4).
+ * Every pair of rates lands in exactly one Condition: after 4, Completion is
+ * 35.01–49.99 (missed) or 50.00+ (met) and LTP is 0–49.99 (met) or
+ * 50.00–74.99 (missed).
  */
-export function resolveCommissionTier(completionPct: number, ltpPct: number, rules: CommissionRules = 2): CommissionTierResult {
-  if (completionPct < 35 || ltpPct > 70) {
+export function resolveCommissionTier(completionPct: number, ltpPct: number, rules: CommissionRules = 3): CommissionTierResult {
+  if (rules === 3) {
+    completionPct = Math.round(completionPct * 100) / 100;
+    ltpPct = Math.round(ltpPct * 100) / 100;
+  }
+  const critical = rules === 3 ? completionPct <= 35 || ltpPct >= 75 : completionPct < 35 || ltpPct > 70;
+  if (critical) {
     return { tier: 4, ratePerTicket: 0, label: "Critical Failure — no commission" };
   }
-  const bothMissed = rules === 2
+  const bothMissed = rules >= 2
     ? completionPct < 50 && ltpPct >= 50
     : completionPct > 35 && completionPct < 50 && ltpPct > 50 && ltpPct < 75;
   if (bothMissed) {

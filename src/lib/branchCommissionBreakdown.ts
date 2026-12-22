@@ -33,7 +33,13 @@ export function branchBreakdown(lines: TechLine[], ticketsOverride: number | nul
   const result = branchCommission(lines, ticketsOverride, paidAt);
   const rules = rulesPaidWith(paidAt);
   const oldWay = rules === 0;
-  const split = splitBranch(lines, oldWay);
+  const split = splitBranch(lines, rules);
+  // Condition 4 cut-offs of the rules this branch is worked out with.
+  const at75 = rules >= 3;
+  const lowCompletion = (c: number) => (at75 ? c <= 35 : c < 35);
+  const highLtp = (l: number) => (at75 ? l >= 75 : l > 70);
+  const lowCompletionText = at75 ? "Completion 35% or lower" : "Completion under 35%";
+  const highLtpText = at75 ? "LTP 75% or higher" : "LTP over 70%";
   const left = new Set<TechLine>(split.left);
   const pool = new Set<TechLine>(split.pool);
 
@@ -42,7 +48,7 @@ export function branchBreakdown(lines: TechLine[], ticketsOverride: number | nul
     const blanks = [t.completionPct <= 0 && "Completion", t.ltpPct <= 0 && "LTP"].filter(Boolean).join(" and ");
     const why =
       counted === "trainee" ? "Trainee, not counted"
-      : counted === "condition4" ? `Condition 4 (${t.completionPct < 35 ? "Completion under 35%" : "LTP over 70%"}), left out`
+      : counted === "condition4" ? `Condition 4 (${lowCompletion(t.completionPct) ? lowCompletionText : highLtpText}), left out`
       : counted === "average" ? (blanks ? `Counted, ${blanks} blank so 0%` : "Counted")
       : counted === "noTickets" ? "No tickets, not in the average"
       : "No numbers yet";
@@ -75,8 +81,8 @@ export function branchBreakdown(lines: TechLine[], ticketsOverride: number | nul
   const noNumbers = ticketsOverride === null && !split.source.some(hasNumbers);
   const nothing = result.allCondition4 || result.counted === 0 || noNumbers;
   const checks: BranchBreakdown["checks"] = nothing ? [] : [
-    { kind: "critical", label: "Completion under 35%?", value: pctText(c), pass: !(c < 35) },
-    { kind: "critical", label: "LTP over 70%?", value: pctText(l), pass: !(l > 70) },
+    { kind: "critical", label: `${lowCompletionText}?`, value: pctText(c), pass: !lowCompletion(c) },
+    { kind: "critical", label: `${highLtpText}?`, value: pctText(l), pass: !highLtp(l) },
     { kind: "target", label: "Completion target: at least 50%", value: pctText(c), pass: c >= 50 },
     { kind: "target", label: "LTP target: under 50%", value: pctText(l), pass: l < 50 },
   ];
@@ -85,7 +91,7 @@ export function branchBreakdown(lines: TechLine[], ticketsOverride: number | nul
     result.allCondition4 ? "Everyone with numbers is Condition 4, so the branch gets no commission."
     : result.counted === 0 ? "No counted technicians, so there's nothing to pay."
     : noNumbers ? "No numbers entered yet."
-    : result.tier === 4 ? `${c < 35 ? "Completion is under 35%" : "LTP is over 70%"}: Condition 4, no commission.`
+    : result.tier === 4 ? `${lowCompletion(c) ? lowCompletionText : highLtpText}: Condition 4, no commission.`
     : result.tier === 3 ? "Both targets missed: Condition 3."
     : result.tier === 2 ? "One target missed: Condition 2."
     : "Both targets met: Condition 1.";
@@ -95,5 +101,5 @@ export function branchBreakdown(lines: TechLine[], ticketsOverride: number | nul
     ? `No commission: ${money(0)}`
     : `${money(result.ratePerTicket)} × ${n} ticket${n === 1 ? "" : "s"} = ${money(result.earned)}`;
 
-  return { techs, completion: working((t) => t.completionPct, c), ltp: working((t) => t.ltpPct, l), tickets, averageNote, checks, verdict, pay, paidEarlier: rules < 2, result };
+  return { techs, completion: working((t) => t.completionPct, c), ltp: working((t) => t.ltpPct, l), tickets, averageNote, checks, verdict, pay, paidEarlier: rules < 3, result };
 }
