@@ -12,6 +12,8 @@ import { StickyHorizontalScrollbar } from "@/components/StickyHorizontalScrollba
 import { TicketColumnFilter } from "@/components/TicketColumnFilter";
 import { CompensationUpdateTab } from "@/components/CompensationUpdateTab";
 import { SignersChecklist } from "@/components/SignersChecklist";
+import { warningFormsSheets } from "@/lib/warningFormsExport";
+import { downloadStyledReport } from "@/lib/styledReportExport";
 import {
   getHrJobPostings,
   addHrJobPosting,
@@ -4279,6 +4281,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
     return Math.max(0, required - listed);
   };
   const [onlyMissingPrior, setOnlyMissingPrior] = useState(false);
+  const [warnExporting, setWarnExporting] = useState(false);
   const missingPriorCount = useMemo(
     () => sentWarningForms.filter((d) => d.status !== "cancelled" && missingPriorWarnings(d) > 0).length,
     [sentWarningForms],
@@ -4323,6 +4326,26 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
       }
     }
   );
+  // Download Excel: the forms in the list as it's filtered now (warningFormsExport.ts).
+  const handleDownloadWarningForms = async () => {
+    const filters = [
+      warningFormSentSearch.trim() ? `search "${warningFormSentSearch.trim()}"` : "",
+      warningBucketPick != null ? (warningBucketPick === 4 ? "more than 3 warnings" : `${["", "1st", "2nd", "3rd"][warningBucketPick]} warning`) : "",
+      onlyMissingPrior ? "missing a previous warning" : "",
+      warningFormIsColumnFiltered("sentBy") ? "Issued By filter" : "",
+      warningFormIsColumnFiltered("status") ? "Status filter" : "",
+    ].filter(Boolean);
+    setWarnExporting(true);
+    setWarnActionError(null);
+    try {
+      const sheets = warningFormsSheets(sortedSentWarningForms, { scope: filters.length ? `Filtered: ${filters.join(", ")}` : "All warning forms" });
+      await downloadStyledReport(`Warning Forms ${new Date().toISOString().slice(0, 10)}.xlsx`, sheets);
+    } catch (err) {
+      setWarnActionError(`Download failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setWarnExporting(false);
+    }
+  };
 
   // ── W-8BEN — HR just picks a recipient; the recipient fills in their own
   // Part I fields on FillW8benPage.tsx and sends the completed PDF back. ──
@@ -25459,6 +25482,16 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
           <span className={`text-xs text-muted-foreground mb-1.5 ${missingPriorCount > 0 || onlyMissingPrior ? "" : "ml-auto"}`}>
             {sortedSentWarningForms.length}{warningFormSentSearch || warningBucketPick != null || onlyMissingPrior ? ` of ${sentWarningForms.length}` : ""} forms
           </span>
+          <button
+            type="button"
+            onClick={() => void handleDownloadWarningForms()}
+            disabled={warnExporting || sortedSentWarningForms.length === 0}
+            className="mb-1 inline-flex items-center gap-1.5 rounded-md border border-green-500/30 bg-green-500/10 px-3 py-1 text-xs font-semibold text-green-200 hover:bg-green-500/20 disabled:opacity-50"
+            title="Excel file of the forms in the list below (search and filters apply): a People sheet with each person's number of warnings and their dates, and a Warnings sheet with every form's details"
+          >
+            {warnExporting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+            Download Excel
+          </button>
         </div>
         {warnActionError && (
           <p className="mx-4 mt-3 text-xs text-red-300 bg-red-500/10 border border-red-500/30 rounded-md px-2.5 py-2">{warnActionError}</p>
