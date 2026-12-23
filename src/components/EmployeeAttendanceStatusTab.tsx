@@ -15,14 +15,16 @@
 import { getRestDayHistory } from "@/lib/supabase/restDayHistory";
 import { offDaysOn, type RestDayHistory } from "@/lib/restDays";
 import { Fragment, useEffect, useMemo, useState } from "react";
-import { Check, ChevronLeft, ChevronRight, Download, Loader2, Pencil, RefreshCw, RotateCcw, Undo2, X } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Download, Loader2, Paperclip, Pencil, RefreshCw, RotateCcw, Undo2, X } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "@/lib/auth";
 import { getCompanyUsers, type ProfileRow } from "@/lib/supabase/users";
 import { getProfileIdByFirebaseUid, getCompanyTimecardEntries, getEntryForDate, saveEntry, deleteEntry, appendEntryNote, addDaysISO, getTimecardResets, undoTimecardReset, getTimecardLog, hoursDiff, type CompanyTimecardEntry, type TimecardReset, type TimecardLogEntry } from "@/lib/supabase/timecards";
 import { getCompanyTimecardCorrections, type TimecardCorrectionRow } from "@/lib/supabase/timecardCorrections";
 import { getCompanyPtoRequests, type PtoRequestRow, type PtoType } from "@/lib/supabase/pto";
-import { getAttendanceNotes, upsertAttendanceNote, type AttendanceNoteRow } from "@/lib/supabase/attendanceNotes";
+import { getAttendanceNotes, upsertAttendanceNote, uploadAttendanceNoteAttachment, removeAttendanceNoteAttachment, type AttendanceNoteRow } from "@/lib/supabase/attendanceNotes";
+import { logActivity } from "@/lib/supabase/hrActivityLog";
+import { AttachmentPreviewModal } from "@/components/AttachmentPreviewModal";
 import { getCsrTeamComposition, type CsrTeamComposition } from "@/lib/supabase/csrTeams";
 import { visibleAttendanceProfileIds } from "@/lib/notifyRouting";
 import { ROLE_LABELS, normalizeRole, getRoleDepartmentBreakdown } from "@/lib/roleLabels";
@@ -209,7 +211,7 @@ const compareTier = (a: string, b: string) => {
 };
 
 export function EmployeeAttendanceStatusTab() {
-  const { uid, role, extraRoles, realRole } = useAuth();
+  const { uid, role, extraRoles, realRole, companyId } = useAuth();
   // HR (and Admin/SuperAdmin) can fix punches straight from the name popup.
   const canEditPunches = [role, ...(extraRoles ?? [])].some((r) => ["HR", "HR_MANAGER", "ADMIN", "SUPERADMIN", "SUPERSUPERADMIN"].includes(normalizeRole(r)));
   const [editingDay, setEditingDay] = useState<string | null>(null);
@@ -732,9 +734,6 @@ export function EmployeeAttendanceStatusTab() {
           ) : !n?.hrNote ? (
             <span className="text-xs text-slate-600">—</span>
           ) : null}
-          {n?.attachmentPath && (
-            <a href={n.attachmentPath} target="_blank" rel="noreferrer noopener" className="block text-[11px] text-blue-300 hover:underline">Attachment</a>
-          )}
         </div>
         <button
           type="button"
@@ -744,6 +743,83 @@ export function EmployeeAttendanceStatusTab() {
         >
           <Pencil className="h-3 w-3" />
         </button>
+      </div>
+    );
+  };
+
+  // Attachments column: a photo / PDF backing up the day (e.g. why they left
+  // early). Same attendance_notes row as the Absent List's attachment, so a
+  // file attached in either place shows in both (migrations 0244 / 0246).
+  const [attachingKey, setAttachingKey] = useState<string | null>(null);
+  const [previewAttachmentUrl, setPreviewAttachmentUrl] = useState<string | null>(null);
+  const attachLabel = (profileId: string, day: string) => `${nameOf(profileId)} — ${day}`;
+  const attachFile = async (profileId: string, day: string, file: File) => {
+    if (!companyId) {
+      alert("Couldn't attach the file: your company isn't loaded yet. Refresh and try again.");
+      return;
+    }
+    const key = `${profileId}|${day}`;
+    setAttachingKey(key);
+    try {
+      await uploadAttendanceNoteAttachment(profileId, day, companyId, file, myProfileId);
+      setNotes(await getAttendanceNotes(rangeStart, date));
+      void logActivity({ action: "attendance_attachment_added", targetType: "attendance_hr_status", targetId: key, targetLabel: attachLabel(profileId, day), details: { fileName: file.name } });
+    } catch (err) {
+      alert(`Failed to attach file: ${err instanceof Error ? err.message : "Unknown error"}`);
+    } finally {
+      setAttachingKey(null);
+    }
+  };
+  const removeAttachment = async (profileId: string, day: string, url: string) => {
+    if (!confirm("Remove this attachment?")) return;
+    const key = `${profileId}|${day}`;
+    setAttachingKey(key);
+    try {
+      await removeAttendanceNoteAttachment(profileId, day, url, myProfileId);
+      setNotes(await getAttendanceNotes(rangeStart, date));
+      void logActivity({ action: "attendance_attachment_removed", targetType: "attendance_hr_status", targetId: key, targetLabel: attachLabel(profileId, day), details: {} });
+    } catch (err) {
+      alert(`Failed to remove attachment: ${err instanceof Error ? err.message : "Unknown error"}`);
+    } finally {
+      setAttachingKey(null);
+    }
+  };
+  const attachmentCell = (profileId: string, day: string) => {
+    const key = `${profileId}|${day}`;
+    const n = noteByKey.get(key);
+    const busy = attachingKey === key;
+    const fmtWhen = (iso: string | null) => (iso ? new Date(iso).toLocaleDateString([], { month: "short", day: "numeric" }) : "");
+    return (
+      <div className="min-w-[120px]">
+        <div className="flex items-center gap-1.5">
+          <label title={n?.attachmentPath ? "Replace the attached file" : "Attach a photo or PDF as proof"} className="cursor-pointer shrink-0 p-1 rounded hover:bg-white/10 text-slate-500 hover:text-white">
+            {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Paperclip className="h-3.5 w-3.5" />}
+            <input
+              type="file"
+              accept="image/*,.pdf"
+              className="hidden"
+              disabled={busy}
+              onChange={(ev) => {
+                const file = ev.target.files?.[0];
+                ev.target.value = "";
+                if (file) void attachFile(profileId, day, file);
+              }}
+            />
+          </label>
+          {n?.attachmentPath ? (
+            <>
+              <button type="button" onClick={() => setPreviewAttachmentUrl(n.attachmentPath)} className="text-[11px] text-blue-300 hover:text-blue-200 underline whitespace-nowrap">View</button>
+              <button type="button" disabled={busy} onClick={() => void removeAttachment(profileId, day, n.attachmentPath!)} className="text-[11px] text-red-400 hover:text-red-300 underline whitespace-nowrap disabled:opacity-50">Remove</button>
+            </>
+          ) : (
+            <span className="text-xs text-slate-600">—</span>
+          )}
+        </div>
+        {n?.attachmentPath && n.attachmentAddedBy ? (
+          <p className="mt-0.5 text-[10px] text-slate-500 whitespace-nowrap">Added by {nameOf(n.attachmentAddedBy)}{n.attachmentAddedAt ? ` · ${fmtWhen(n.attachmentAddedAt)}` : ""}</p>
+        ) : !n?.attachmentPath && n?.attachmentRemovedBy ? (
+          <p className="mt-0.5 text-[10px] text-slate-500 whitespace-nowrap">Removed by {nameOf(n.attachmentRemovedBy)}{n.attachmentRemovedAt ? ` · ${fmtWhen(n.attachmentRemovedAt)}` : ""}</p>
+        ) : null}
       </div>
     );
   };
@@ -1002,6 +1078,7 @@ export function EmployeeAttendanceStatusTab() {
                           <th className="px-3 py-2" title="Meal End − Meal Start. Paid = counted in Total Hours (worked over 6 hours); Unpaid = taken off (6 hours or less)">Meal Time</th>
                           <th className="px-3 py-2 text-right" title="Time In → Time Out; the meal is paid (not taken off) when they worked over 6 hours">Total Hours</th>
                           <th className="px-3 py-2">Notes</th>
+                          <th className="px-3 py-2" title="Photo or PDF backing up the day — the same file shows on the Absent List">Attachments</th>
                           {canEditPunches && <th className="px-3 py-2"></th>}
                         </tr>
                       </thead>
@@ -1029,6 +1106,7 @@ export function EmployeeAttendanceStatusTab() {
                                 <td className="px-3 py-2"></td>
                                 <td className="px-3 py-2"></td>
                                 <td className="px-3 py-2">{notesCell(p.id, day)}</td>
+                              <td className="px-3 py-2">{attachmentCell(p.id, day)}</td>
                                 <td className="px-2 py-1.5 whitespace-nowrap">
                                   <button type="button" onClick={() => saveEdit(p.id, day)} disabled={savingEdit} title="Save" className="p-1.5 rounded bg-green-600 hover:bg-green-700 text-white disabled:opacity-50 mr-1">
                                     {savingEdit ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
@@ -1175,6 +1253,7 @@ export function EmployeeAttendanceStatusTab() {
                                 })()}
                               </td>
                               <td className="px-3 py-2">{notesCell(p.id, day)}</td>
+                              <td className="px-3 py-2">{attachmentCell(p.id, day)}</td>
                               {canEditPunches && (
                                 <td className="px-2 py-2 whitespace-nowrap">
                                   {day <= today && resetConfirmDay === day ? (
@@ -1231,7 +1310,7 @@ export function EmployeeAttendanceStatusTab() {
                             </tr>
                             {ticketOpen && (
                               <tr className="border-b border-white/5 bg-slate-950/60">
-                                <td colSpan={canEditPunches ? 11 : 10} className="px-3 py-2 pl-8">
+                                <td colSpan={canEditPunches ? 12 : 11} className="px-3 py-2 pl-8">
                                   {ticketsFor?.loading ? (
                                     <span className="text-xs text-slate-400"><Loader2 className="h-3.5 w-3.5 animate-spin inline mr-1" />Loading tickets…</span>
                                   ) : !dayTickets || dayTickets.length === 0 ? (
@@ -1285,6 +1364,9 @@ export function EmployeeAttendanceStatusTab() {
         </table>
       </div>
 
+      {previewAttachmentUrl && (
+        <AttachmentPreviewModal url={previewAttachmentUrl} title="Attendance attachment" onClose={() => setPreviewAttachmentUrl(null)} />
+      )}
     </div>
   );
 }
